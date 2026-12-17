@@ -12,7 +12,11 @@ export function apply(ctx, c) {
   const deferred = new Map()
   const completed = new Set()
   for (const group of c.discovery?.groups ?? []) {
-    for (const id of group.candidates) deferred.set(id, group)
+    let previous = [group.selector]
+    for (const candidates of [group.candidates,...(group.then ?? [])]) {
+      for (const id of candidates) deferred.set(id, { previous, candidates })
+      previous = candidates
+    }
   }
   const usage = { requests: 0, reported: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }
   const { maxRequests, maxOutputTokens, maxTokens, timeoutMs, maxNodes } = c
@@ -52,7 +56,7 @@ export function apply(ctx, c) {
   function permitted(e) {
     const id = ref(e)
     const group = deferred.get(id)
-    if (group && (!completed.has(group.selector) || group.candidates.some(r => attemptedInputs.includes(r)))) return
+    if (group && (!group.previous.some(ref => completed.has(ref)) || group.candidates.some(r => attemptedInputs.includes(r)))) return
     return id
   }
   save()

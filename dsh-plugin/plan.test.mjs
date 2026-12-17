@@ -229,7 +229,7 @@ test('mandatory review with a single request fails before reading files', t => {
   assert.doesNotMatch(out.stdout, /PRIVATE_FIXTURE/)
 })
 
-import { discoveryPolicy, selectEngine, nativeTask } from './installed/engine.mjs'
+import { discoveryPolicy, selectEngine, nativeTask, mayDiscover } from './installed/engine.mjs'
 import { apply as nativeObserver } from './installed/native.mjs'
 
 const base = { strategy:'adaptive', files:['memo.json'], sources:[], maxNodes:16, maxRequests:8 }
@@ -325,7 +325,7 @@ test('native observer rejects incomplete streams, wrong models, missing receipts
 test('discovery parsing requires complete coverage and disjoint approved candidates', () => {
   const task = '先并行读取 F1、F2。根据 F1 从 F3、F4 中选择一项。'
   const groups = [{selector:'F1',candidates:['F3','F4']}]
-  assert.deepEqual(discoveryPolicy(task,[],undefined,4,true), {dispatch:'ready',groups})
+  assert.deepEqual(discoveryPolicy(task,[],undefined,4,true), {dispatch:'auto',groups})
   assert.deepEqual(discoveryPolicy('', ['F1=F3,F4'],'batch',4,false), {dispatch:'batch',groups})
   assert.equal(discoveryPolicy(task,[],undefined,4,false),undefined)
   assert.equal(discoveryPolicy('分析所有输入',[],undefined,4,true),undefined)
@@ -372,4 +372,54 @@ test('offline discovery preview keeps both losing and winning sources unopened',
     assert.deepEqual(g.deferredInputs,['F3','F4'])
     assert.doesNotMatch(out.stdout,/PRIVATE_FIXTURE/)
   }
+})
+
+test('ordinary requests can trigger discovery without numbered inputs', () => {
+  for (const request of [
+    '根据清单中的包查对应仓库，再按其许可证选择资料',
+    '按台网计数选取范围，并核对相应的基准报告',
+    'Based on the package name choose the matching repo and license',
+  ]) {
+    assert.equal(mayDiscover(request,6),true)
+    assert.equal(mayDiscover(request,2),false)
+  }
+  assert.equal(mayDiscover('阅读全部输入并提取数据',6),false)
+  assert.equal(mayDiscover('按需选择，先只读一个文件',4),false)
+  assert.equal(selectEngine('auto','查项目',{ ...base,inferDispatch:'auto' }).reason,'dynamic-follow-up')
+  assert.doesNotMatch(nativeTask('查项目',{...base,inferDispatch:'auto',sources:[{name:'one',kind:'web'}]}),/分别调用|selector/)
+})
+
+test('manual chains preserve alternatives and validate every level', () => {
+  const group = {selector:'F1',candidates:['F3','F4'],then:[['F5','F6'],['F7','F8']]}
+  assert.deepEqual(discoveryPolicy('',['F1=F3,F4=F5,F6=F7,F8'],undefined,8,false),{dispatch:'auto',groups:[group]})
+  for (const spec of ['F1=F2,F3=F3,F4','F1=F2,F3=F1,F4','F1=F2,F3=F4','F1=F2,F3=F4,F9','F1=F2,F3=']) {
+    assert.throws(() => discoveryPolicy('',[spec],'ready',8,false))
+  }
+})
+
+test('the stock loop may enter a later level only after one successful result from the preceding level',async t => {
+  const { hooks } = nativeFixture(t,{sources:[{},{},{},{}],discovery:discoveryPolicy('', ['F1=F2,F3=F4,F5'],'ready',5,false)})
+  const tool = ref => ({ name:'ooo_source',arguments:{ref} })
+  const open = e => hooks['tools/execute'](e, async () => ({}))
+  await open({name:'read',arguments:{file_path:'north.txt'}})
+  assert.match(hooks.guard(tool('F4')),/approved/)
+  await open(tool('F3'))
+  assert.equal(hooks.guard(tool('F5')),undefined)
+  await open(tool('F5'))
+  assert.match(hooks.guard(tool('F4')),/approved/)
+})
+
+test('automatic dispatch is visible in a zero-request two-level preview',t => {
+  const {cwd,run}=fixture(t)
+  const sources=['slow','js','py','mit','bsd'].map(name=>({name,kind:'github',repo:'example/'+name}))
+  writeFileSync(join(cwd,'sources.json'),JSON.stringify(sources))
+  const out=run('plan','--mock','--json','--file','north.txt','--sources','sources.json',
+    '--discover','F1=F3,F4=F5,F6','核对项目和许可证')
+  assert.equal(out.status,0,out.stderr)
+  const g=out.stdout.trim().split('\n').map(s=>JSON.parse(s)).find(e=>e.type==='task_graph')
+  assert.equal(g.usage.requests,0)
+  assert.equal(g.estimate.dispatch.requested,'auto')
+  assert.equal(g.estimate.choice,'ready')
+  assert.deepEqual(g.nodes.map(n=>n.id),['F1','F2','decide-1','decide-1-2','answer'])
+  assert.deepEqual(g.deferredInputs,['F3','F4','F5','F6'])
 })

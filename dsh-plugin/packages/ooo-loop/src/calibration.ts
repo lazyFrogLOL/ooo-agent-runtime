@@ -11,7 +11,7 @@ const key = z.string().regex(/^[a-f0-9]{24}$/)
 const sample = z.strictObject({
   at: z.number().int().positive(), group: key,
   tools: z.array(z.strictObject({ key, ms })).max(32),
-  first: ms.optional(), direct: ms.optional(),
+  decision: ms.optional(), first: ms.optional(), direct: ms.optional(),
   split: z.strictObject({ partition: key, early: ms, final: ms }).optional(),
 })
 const profile = z.strictObject({ version: z.literal(1), samples: z.array(sample).max(96) })
@@ -26,6 +26,8 @@ export const partition = (ids: string[]) => hash(ids.toSorted())
 export function workload(config: PlannerConfig, family: Family) {
   const size = config.inputBytes ?? 0
   const tools = [...config.files.map(() => hash('read')), ...config.sources.map((s) => {
+    if (config.discovery) return hash('follow-up', s.kind, s.name, s.kind === 'github' ? s.repo
+      : s.kind === 'test' ? s.file : s.url, s.kind === 'mcp' ? s.tool : '')
     if (s.kind === 'test') return hash(s.kind, s.file)
     if (s.kind === 'github') return hash(s.kind, !!s.issue)
     return hash(s.kind, new URL(s.url).origin, s.kind === 'mcp' ? s.tool : '')
@@ -55,6 +57,7 @@ export function learn(job: Workload, samples: Sample[]) {
     const rows = s.tools.filter(t => t.key === id)
     return rows.length ? [median(rows.map(t => t.ms))] : []
   })))
+  const decision = measure(matched.flatMap(s => s.decision ?? []))
   const first = measure(matched.flatMap(s => s.first ?? []))
   const direct = measure(matched.flatMap(s => s.direct ?? []))
   function split(ids: string[]) {
@@ -62,7 +65,7 @@ export function learn(job: Workload, samples: Sample[]) {
     const rows = matched.flatMap(s => s.split?.partition === k ? [s.split] : [])
     return { early: measure(rows.map(s => s.early)), final: measure(rows.map(s => s.final)) }
   }
-  return { family: job.family, tools, first, direct, split }
+  return { family: job.family, tools, decision, first, direct, split }
 }
 export type Learned = ReturnType<typeof learn>
 
@@ -78,6 +81,11 @@ export function observe(job: Workload, trace: DagTraceFile, now = Date.now()): S
     return duration === undefined ? [] : [{ key: id, ms: duration }]
   })
   const row: Sample = { at: now, group: job.group, tools }
+  if (planning.discoveries?.length) {
+    const decisions = planning.discoveries.filter(r => r.via === 'model')
+    const times = decisions.flatMap(r => elapsed.get(r.id) ?? [])
+    if (times.length && times.length === decisions.length) row.decision = median(times)
+  }
   const answer = elapsed.get('answer')
   // Only compare like-for-like local topologies. Planner/expansion calls have
   // different prompts, context and output lengths. Their tool timings still count.
@@ -99,7 +107,7 @@ export function observe(job: Workload, trace: DagTraceFile, now = Date.now()): S
 export function localHistory(config: PlannerConfig, provider: string, model: string) {
   if (!config.calibration || !config.workspace || provider === 'mock' || provider === 'ooo-fixture') return
   const dir = join(config.workspace, '.ooo')
-  const file = join(dir, 'latency-v1-' + hash(config.calibration, provider, model) + '.json')
+  const file = join(dir, 'latency-v1-' + hash(config.calibration, provider, model, ...(config.discovery ? ['dispatch'] : [])) + '.json')
   function read() {
     if (!existsSync(dir)) return []
     if (realpathSync(dir) !== dir || !lstatSync(dir).isDirectory()) throw new Error('unsafe calibration root')

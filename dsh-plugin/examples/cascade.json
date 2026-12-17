@@ -1,0 +1,31 @@
+[
+  {
+    "name": "consumption",
+    "kind": "mcp",
+    "url": "https://learn.microsoft.com/api/mcp",
+    "tool": "microsoft_docs_search",
+    "arguments": {
+      "query": "Azure Functions consumption plan function timeout default hosting options"
+    }
+  },
+  {
+    "name": "azure-sdk-for-python",
+    "kind": "github",
+    "repo": "Azure/azure-sdk-for-python"
+  },
+  {
+    "name": "azure-sdk-for-js",
+    "kind": "github",
+    "repo": "Azure/azure-sdk-for-js"
+  },
+  {
+    "name": "MIT",
+    "kind": "web",
+    "url": "https://api.github.com/licenses/mit"
+  },
+  {
+    "name": "Apache-2.0",
+    "kind": "web",
+    "url": "https://api.github.com/licenses/apache-2.0"
+  }
+]

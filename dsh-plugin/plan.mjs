@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, statSync, existsSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { discoveryPolicy, selectEngine } from './installed/engine.mjs'
+import { discoveryPolicy, mayDiscover, selectEngine } from './installed/engine.mjs'
 import { checkedFiles, launchGraph } from './cli-common.mjs'
 
 // A repeatable offline transport fixture. This plan deliberately leaves the
@@ -29,15 +29,18 @@ function fixture(files) {
 function dispatchReport(planning, spans) {
   if (!planning.discoveries || !spans) return planning.discoveries
   const times = new Map(spans.map(s => [s.id,s]))
-  const barrier = Math.max(...planning.nodes.filter(n => n.kind === 'tool').map(n => times.get(n.id).settledAt))
+  const initial = Math.max(...planning.nodes.filter(n => n.kind === 'tool').map(n => times.get(n.id).settledAt))
   return planning.discoveries.map(d => {
+    const wave = planning.discoveries.filter(p => p.level === d.level - 1)
+    const barrier = wave.length ? Math.max(...wave.map(p => times.get(p.selected).settledAt)) : initial
     const child = times.get(d.selected)
     const trigger = times.get(d.selector)
     const decision = times.get(d.id)
     return { ...d, decisionMs:decision.settledAt - decision.startedAt,
       afterSelectorMs:child.startedAt - trigger.settledAt,
-      beforeBarrierMs:Math.max(0,barrier - child.startedAt),
-      overlapMs:Math.max(0,Math.min(child.settledAt,barrier) - child.startedAt) }
+      beforeWaveMs:Math.max(0,barrier - child.startedAt),
+      beforeBarrierMs:Math.max(0,initial - child.startedAt),
+      overlapMs:Math.max(0,Math.min(child.settledAt,initial) - child.startedAt) }
   })
 }
 
@@ -48,7 +51,7 @@ function report(trace, mode, mock) {
   return {
     version: 3, mode, mock, outputNode, strategy, routeReason, planningRequests, repairReason, workerEffort: planning.workerEffort,
     discoveries: dispatchReport(planning,trace.traces), isolatedWorkers: planning.isolatedWorkers, branch: planning.branch, inferred: planning.inferred, lengthCheck: planning.lengthCheck, validation: planning.validation,
-    estimate: planning.discoveries ? { choice:planning.estimate.choice, parallel:planning.estimate.parallel } : planning.estimate,
+    estimate: planning.discoveries ? { choice:planning.estimate.choice, parallel:planning.estimate.parallel, dispatch:planning.estimate.dispatch } : planning.estimate,
     timings: trace.traces?.map(({ id, kind, startedAt, settledAt }) => ({
       id, kind, startMs: startedAt - trace.startedAt, durationMs: settledAt - startedAt,
     })),
@@ -81,6 +84,10 @@ function format(graph) {
   }
   for (const d of graph.discoveries ?? []) lines.push('动态选择  ' + d.selector + ' → ' + (d.selected ?? d.candidates.join(' / ')))
   const cost = graph.estimate
+  if (cost?.dispatch) {
+    const d = cost.dispatch
+    lines.push('调度 ' + d.choice + '，预计乱序 ' + d.readyMs + ' ms，等齐 ' + d.batchMs + ' ms，最低收益 ' + d.minSavingMs + ' ms')
+  }
   if (graph.branch) lines.push(`条件分支 ${graph.branch.selector} → ${graph.branch.selected ?? graph.branch.status}`)
   if (cost?.split && !graph.branch && !graph.discoveries) lines.push(`预计一次汇总 ${cost.directMs} ms，提前分析 ${cost.split.splitMs} ms，选择 ${cost.choice}`)
   if (graph.validation?.audit === 'pending') lines.push('交付前需模型复核')
@@ -93,7 +100,7 @@ function format(graph) {
 async function main(host, tsx, action, args) {
   const installed = host === '--installed'
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
-    discover:{ type:'string', multiple:true, default:[] }, dispatch:{ type:'string' },
+    'max-spawn-depth':{type:'string'}, 'max-spawned-calls':{type:'string'}, discover:{ type:'string', multiple:true, default:[] }, dispatch:{ type:'string' },
     engine: { type: 'string' }, branch: { type: 'string' }, semantic: { type: 'string' },
     'no-calibration': { type: 'boolean' }, 'no-inference': { type: 'boolean' },
     sources: { type: 'string' }, costs: { type: 'string' }, contract: { type: 'string' }, schema: { type: 'string' },
@@ -109,8 +116,8 @@ async function main(host, tsx, action, args) {
     console.log(`Usage: ./ooo ${installed ? 'harness ' : ''}${action} [--file FILE]... [--model ID] [--max-nodes N] [--max-requests N] [--graph NEW.json] [--json] [--mock] "task"`)
     if (installed) console.log('Runs the installed Harness CLI in a temporary profile. No session resume.')
     if (installed) console.log('--engine auto|native|ooo. Auto uses the stock loop for open tasks and OOO for policies, structured results or approved external tools.')
-    console.log('--discover F1=F3,F4 selects one deferred source after F1. Repeat for independent groups. All non-candidates start immediately.')
-    console.log('--dispatch ready|batch. Ready acts on the selector immediately. Batch waits for all initial tools.')
+    console.log('--discover auto infers dependencies from task and approved names. Manual chain: --discover F1=F3,F4=F5,F6. Repeat for independent groups.')
+    console.log('--dispatch auto|ready|batch. Auto compares estimated durations. Depth defaults to 2 (--max-spawn-depth 1..4, --max-spawned-calls 1..16).')
     console.log('--sources inputs.json adds approved public HTTPS, GitHub, read-only MCP and Node tests (requires --allow-tests).')
     console.log('--allow-proxy-dns additionally trusts 198.18.0.0/15 from a local DNS proxy. Never use on untrusted networks.')
     console.log('--branch file.json enforces an exclusive local branch. The selector is the only initial input.')
@@ -139,6 +146,7 @@ async function main(host, tsx, action, args) {
   }
   const maxNodes = limit('max-nodes', 16, 48)
   const limits = {
+    maxSpawnDepth:limit('max-spawn-depth',2,4), maxSpawnedCalls:limit('max-spawned-calls',4,16),
     maxNodes, maxRequests: limit('max-requests', maxNodes + 1, 49, strategy === 'dag' ? 2 : 1),
     maxRepairs: limit('max-repairs', 1, 1, 0), timeoutMs: limit('timeout-ms', 120000, 3600000),
     maxOutputTokens: limit('max-output-tokens', 8192, 1000000), maxTokens: limit('max-tokens', 32768, 10000000),
@@ -160,10 +168,26 @@ async function main(host, tsx, action, args) {
   const calibration = values.mock || values['no-calibration'] || costs !== undefined ? undefined : installed ? 'installed' : 'pinned'
   const branch = values.branch === undefined ? undefined : readConfig(values.branch)
   const semantic = values.semantic ?? (values.mock ? 'local' : 'auto')
-  const discovery = discoveryPolicy(task, values.discover, values.dispatch, files.length + sources.length, !values['no-inference'])
+  const count = files.length + sources.length
+  const infer = !values['no-inference']
+  const force = values.discover.includes('auto')
+  if (force && (values.discover.length !== 1 || count < 3 || !infer || branch || strategy !== 'adaptive')) {
+    throw Error('Automatic discovery requires inference, adaptive strategy, at least three inputs and no other policy')
+  }
+  const explicit = force ? [] : values.discover
+  const local = !force && discoveryPolicy(task, explicit, undefined, count, infer)
+  const auto = force || (!local && infer && !branch && strategy === 'adaptive' && mayDiscover(task,count))
+  if (auto && values.dispatch !== undefined && !['auto','ready','batch'].includes(values.dispatch)) throw Error('Invalid dispatch')
+  const inferDispatch = auto ? values.dispatch ?? 'auto' : undefined
+  const discovery = auto ? undefined : discoveryPolicy(task,explicit,values.dispatch,count,infer)
+  if (auto && values.mock) throw Error('Dependency inference requires a model. For offline preview supply explicit --discover groups')
+  if (discovery) {
+    const depths = discovery.groups.map(g => 1 + (g.then?.length ?? 0))
+    if (Math.max(...depths) > limits.maxSpawnDepth || depths.reduce((a,b) => a+b,0) > limits.maxSpawnedCalls) throw Error('Discovery exceeds spawn limits')
+  }
   if (discovery && (branch !== undefined || strategy !== 'adaptive')) throw Error('Discovery requires adaptive strategy and no --branch')
   if (discovery && values.mock && action === 'auto') throw Error('Use plan --mock to preview discovery. Execution needs a real decision')
-  const extensions = { discovery, branch, semantic, contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
+  const extensions = { inferDispatch, discovery, branch, semantic, contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
   const workspace = process.cwd()
   const mode = action === 'plan' ? 'preview' : 'execute'
   if (!['auto','local','model','independent'].includes(semantic)) throw Error('Unknown --semantic mode')
@@ -196,7 +220,7 @@ async function main(host, tsx, action, args) {
     })
     const receipt = native && existsSync(tracePath) ? JSON.parse(readFileSync(tracePath, 'utf8')) : undefined
     const incomplete = native && discovery && discovery.groups.some(g =>
-      g.candidates.filter(ref => receipt?.attemptedInputs?.includes(ref)).length !== 1)
+      [g.candidates,...(g.then ?? [])].some(ids => ids.filter(ref => receipt?.attemptedInputs?.includes(ref)).length !== 1))
     if (native && (incomplete || child.error || child.status !== 0 || receipt?.failure || !receipt?.usage?.reported
       || receipt.usage.requests !== receipt.usage.reported || receipt.executionMs > limits.timeoutMs)) {
       if (values.json) console.log(JSON.stringify({ type:'task_error', ...meta, ...receipt }))

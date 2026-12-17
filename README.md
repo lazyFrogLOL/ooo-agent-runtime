@@ -37,15 +37,23 @@ OOO_TEST_INSTALLED=1 node --test dsh-plugin/plan.test.mjs
 
 ### 让慢工具和后续查询重叠
 
-假设 F1 返回 GitHub 仓库的主语言，F2 查询云函数资源规格。F1 就绪后即可让模型按主语言选择 F3 或 F4 的运行时文档。所选工具在运行中加入图，最终汇总同时等待它和 F2，未选文档不会请求。
+把允许查询的文件和工具列在清单里，直接描述任务。下面的预览使用真实模型推导依赖，会产生 API 费用，但不会读取输入正文。换成 `auto` 会访问 GitHub 和 Microsoft Learn。
 
 ```bash
-./ooo harness plan --mock --engine auto --json \
-  --sources dsh-plugin/examples/discovery.json \
-  "先并行读取 F1、F2。根据 F1 从 F3、F4 中选择一项。按仓库主语言选择运行时文档，JavaScript 查 F3，Python 查 F4。结合 F2 报告最大实例内存。"
+./ooo harness plan --json --file dsh-plugin/examples/manifest.json \
+  --sources dsh-plugin/examples/cascade.json \
+  "按包清单中的 bugs 链接找到对应仓库，查主语言和默认分支，再按仓库的许可证查对应的 key 和 node_id。另查传统 Consumption 计划函数超时上限。"
 ```
 
-把 `plan --mock` 换成 `auto` 可用本机真实模型执行，会访问 GitHub、Microsoft Learn 并产生 API 费用。自由描述任务时，用 `--discover F1=F3,F4` 显式标记选择关系。默认 `--dispatch ready`，用 `--dispatch batch` 对照等首批全部完成再做决策的耗时。可从 `discoveries`、`timings` 和 `finalNodes` 查看实际重叠、运行中派发和最终依赖。[规则与边界](dsh-plugin/PLANNING.md#动态派发后续工具)
+希望离线预览时，可以把两层依赖写明。第一层从 F3、F4 中选一个，依据其实际结果再从 F5、F6 中选一个。F2 的独立查询可以一直运行。
+
+```bash
+./ooo harness plan --mock --json --file dsh-plugin/examples/manifest.json \
+  --sources dsh-plugin/examples/cascade.json --discover F1=F3,F4=F5,F6 \
+  "查对应仓库和许可证资料，核对函数超时上限。"
+```
+
+默认 `--dispatch auto` 会参考本地耗时、模型决策时间和工具并发限制选择调度方式。用 `--dispatch ready` 强制尽早派发，`--dispatch batch` 等同层完成。查看 `estimate.dispatch`、`discoveries` 和 `finalNodes` 核对估算与运行结果。自动识别适用于从清单中逐层择一的任务，识别不准时可显式指定。能唯一映射到证据字段和候选名称的简单中文整数比较可在本地执行，省去对应的模型调用。详见[规则与边界](dsh-plugin/PLANNING.md#动态派发后续工具)。
 
 ### 成本调度和交付验收
 

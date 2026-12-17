@@ -31,7 +31,8 @@ import { z } from 'zod'
 import { runOutOfOrder, TaskGraph, type NodeTrace, type OooNode } from './scheduler.ts'
 import { localHistory, observe, workload } from './calibration.ts'
 import { auditInstruction, needsAudit, needsReference, referenceInputs, referenceInstruction, referenceQuotes, verdict } from './audit.ts'
-import { discoveryPlan, decisionInstruction, resolveDecision } from './discovery.ts'
+import { numericPairs, numericRule, numericValues } from './numeric-choice.ts'
+import { discoveryPlan, decisionInstruction, resolveDecision, UnmatchedQuote, discoveryInstructions, inferPolicy } from './discovery.ts'
 import { isolatedWorkers, branchRule, evaluate, type Branch } from './branches.ts'
 import { answerChecker, type Validation } from './answer-check.ts'
 import { PlanBudget, type RequestLimit } from './plan-budget.ts'
@@ -315,6 +316,32 @@ function directPreview(dag: GeneratedPlan, runtime: DagRuntime): DagAnswer {
   return capturedAnswer(capture, { provider: runtime.provider, model: runtime.model })
 }
 
+async function discover(runtime: DagRuntime, config: PlannerConfig, budget: PlanBudget, reviews: number, task:string) {
+  const pairs = numericPairs(config,task)
+  const reserve = config.mode === 'preview' ? 0 : 2 + reviews
+  if (config.discovery || config.branch || config.strategy !== 'adaptive' || !config.maxSpawnDepth || !config.maxSpawnedCalls
+    || config.maxNodes < 4 || config.files.length + config.sources.length < 3) throw new Error('incompatible discovery request')
+  for (let i = 0; ; i++) {
+    const limit = budget.allowance(i ? 'repair' : 'plan', reserve)
+    limit.maxTokens = Math.min(limit.maxTokens, 512)
+    const route = await routeFor(runtime,limit)
+    const output = await runReasonNode(runtime.ctx, {
+      id:'discover', name:i ? '上一方案无效。重新检查所有输入的唯一归属、角色与层次。' : '列出依赖关系。只返回 JSON。',
+      kind:'reason', arguments:{}, dependsOn:[],
+    }, [], route, runtime.sessionId, runtime.signal, [], runtime.input ?? [], undefined,
+    discoveryInstructions(config,pairs), { budget, limit })
+    if (output.toolCalls || !output.usage) throw new Error('invalid dependency proposal')
+    try {
+      const discovery = inferPolicy(output.text, config, pairs)
+      return { discovery, planningRequests:i + 1, ...i ? { repairReason:'invalid dependency proposal' } : {} }
+    } catch {
+      if (i >= config.maxRepairs || budget.snapshot().limits.maxRequests < i + 2 + reserve) {
+        throw new Error('cannot infer safe dependencies. Provide explicit --discover groups')
+      }
+    }
+  }
+}
+
 export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig): Promise<void> {
   const startedAt = Date.now()
   const deadline = new AbortController()
@@ -323,14 +350,16 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
   const bounded = { ...runtime, signal }
   const request = (runtime.input ?? []).flatMap(m => m.role === 'user'
     ? m.content.flatMap(b => b.type === 'text' ? [b.text] : []) : []).join('\n')
-  const history = config.discovery ? undefined : localHistory(config, runtime.provider, runtime.model)
+
   const audit = needsAudit(config, request)
   const independent = needsReference(config, request)
   const reviews = Number(audit) + Number(independent)
   // Reserve the required review before considering splits or planning repairs.
-  const routing = audit ? { ...config, maxRequests: (config.maxRequests ?? config.maxNodes + 1) - reviews } : config
-  const decision = chooseStrategy(routing, request, runtime.maxParallelTools, history?.samples)
-  const effort = workerEffort(decision.estimate.choice === 'planner' ? 'dag' : 'direct', request)
+  let routing = audit ? { ...config, maxRequests: (config.maxRequests ?? config.maxNodes + 1) - reviews } : config
+  let history = config.inferDispatch ? undefined : localHistory(config, runtime.provider, runtime.model)
+  let decision = config.discovery || config.inferDispatch ? undefined
+    : chooseStrategy(routing, request, runtime.maxParallelTools, history?.samples)
+  const effort = workerEffort(decision?.estimate.choice === 'planner' ? 'dag' : 'direct', request)
   const budget = new PlanBudget(config, effort)
   let branch: Branch | undefined
   let inferred: PlanningRecord['inferred']
@@ -342,7 +371,14 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     const preview = config.mode === 'preview'
     branch = branchRule(config, request)
     if (branch && config.discovery) throw new Error('branch and discovery are mutually exclusive')
-    const discovery = config.discovery ? discoveryPlan(config, id => inputNode(config, id)) : undefined
+    const inferredPlan = config.inferDispatch && !branch ? await discover(bounded,config,budget,reviews,request) : undefined
+    if (inferredPlan) {
+      config = { ...config, discovery:inferredPlan.discovery }
+      routing = { ...routing, discovery:inferredPlan.discovery }
+      history = localHistory(config, runtime.provider, runtime.model)
+    }
+    decision ??= chooseStrategy(routing, request, runtime.maxParallelTools, history?.samples)
+    const discovery = config.discovery ? discoveryPlan(config, id => inputNode(config, id), decision.estimate.choice === 'batch') : undefined
     if (branch && config.strategy !== 'dag') {
       decision.estimate.choice = 'conditional'
       decision.strategy = 'dag'
@@ -357,7 +393,8 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     }
     if (audit) validation.audit = 'pending'
     const { choice, split } = decision.estimate
-    const generated = discovery ? { dag: discovery.dag as GeneratedPlan, planningRequests: 0 }
+    const generated = discovery ? { dag:discovery.dag as GeneratedPlan, planningRequests:inferredPlan?.planningRequests ?? 0,
+      ...inferredPlan?.repairReason ? { repairReason:inferredPlan.repairReason } : {} }
       : choice === 'conditional' && branch
         ? { dag: conditionalPlan(config, branch), planningRequests: 0 }
         : choice !== 'planner'
@@ -447,6 +484,7 @@ async function executeDag(
     && (node.dependsOn.length > 0 || node.operationId !== undefined || (!legacy && node.effect !== 'pure'))
     ? [node.tool] : []))
   // Only the current reasoning slot can issue a spawn. Consume its offer once.
+  const localChoices = new Map<string,string>()
   const decisions = new Map(planned?.planning.discoveries?.map(r => [r.id,r]))
   const offered = new Map<string, Set<string>>()
   const callsByNode = new Map<string, SpawnedCall>()
@@ -600,14 +638,19 @@ async function executeDag(
     (result: NodeResult): OooNode<NodeResult>[] => {
       const decision = decisions.get(parent.id)
       if (decision && planned) {
-        if (result.toolCalls || !result.usage || decision.selected) throw new Error('invalid follow-up response')
-        const selected = resolveDecision(decision, result.text, resultOf(decision.selector).text)
+        const local = localChoices.get(parent.id)
+        if (result.toolCalls || (!local && !result.usage) || decision.selected) throw new Error('invalid follow-up response')
+        const selected = local ?? resolveDecision(decision, result.text, resultOf(decision.selector).text)
+        if (!decision.candidates.includes(selected)) throw new Error('invalid local follow-up')
         if (configById.has(selected) || spawnedConfigs.has(selected) || spawnedConfigs.size >= maxCalls
           || configById.size + spawnedConfigs.size >= planned.config.maxNodes) throw new Error('follow-up admission failed')
         const child = { ...inputNode(planned.config, selected), dependsOn:[parent.id] }
         requireInputs(ctx, [child])
         signal.throwIfAborted()
         decision.selected = selected
+        for (const next of decisions.values()) {
+          if (next.previous === parent.id) next.selector = selected
+        }
         spawnedConfigs.set(selected, child)
         graph.rerouteDependents(parent.id, selected)
         return [{ id:selected, name:child.name, kind:'tool', effect:'pure', dependsOn:child.dependsOn }]
@@ -780,6 +823,22 @@ async function executeDag(
       const config = resolveConfig(node.id)
       const terminal = (original.get(node.id) ?? config).id === dag.outputNode
       const decision = decisions.get(node.id)
+      if (decision?.previous && decisions.get(decision.previous)?.selected !== decision.selector) {
+        throw new Error('missing previous winner')
+      }
+      if (decision && planned) {
+        const rule = numericRule(planned.config,planned.request,decision.candidates)
+        const values = rule && numericValues(resultOf(decision.selector).text)
+        const ref = values && rule.evaluate(values)
+        if (rule && ref) {
+          pendingReasons--
+          spareRequests++
+          localChoices.set(node.id,ref)
+          decision.via = rule.kind
+          return { text:'' }
+        }
+        decision.via = 'model'
+      }
       const meter = planned
         ? { budget: planned.budget, limit: planned.budget.allowance(decision ? 'decide' : 'reason', --pendingReasons + reservedReviews(), reservedReviews()) }
         : undefined
@@ -820,7 +879,8 @@ async function executeDag(
         planned.checker.reminder(evidenceFor(node.id), planned.length?.scope === 'whole' ? planned.length.limit : undefined),
       ].filter(Boolean).join('\n') : undefined
       const input = config.useInput ? options.input ?? [] : []
-      const system = decision ? decisionInstruction : planned ? workerInstructions(planned.config, terminal) : undefined
+      const system = decision && planned ? decisionInstruction(planned.request,resultOf(decision.selector).text)
+        : planned ? workerInstructions(planned.config, terminal) : undefined
       let result: NodeResult
       try {
         result = await runReasonNode(ctx, config, deps, route, options.sessionId, signal, tools, input, capture, system, meter, reminder)
@@ -839,6 +899,23 @@ async function executeDag(
         result = await runReasonNode(ctx, config, deps, route, options.sessionId, signal, [], input, capture,
           system, { budget: planned.budget, limit }, blank ? reminder : '仅返回关键数值和依据，省略推导。不调用工具。')
         if (result.toolCalls) throw new Error('retry cannot expand the graph')
+      }
+      if (decision && planned && !result.toolCalls && result.usage) {
+        try {
+          resolveDecision(decision, result.text, resultOf(decision.selector).text)
+        } catch (error) {
+          if (!(error instanceof UnmatchedQuote) || retried || spareRequests < 1 || !planned.config.maxRepairs
+            || planned.planning.repairReason) throw error
+          const limit = planned.budget.allowance('decide', pendingReasons + reservedReviews())
+          signal.throwIfAborted()
+          retried = true
+          spareRequests--
+          planned.planning.repairReason = 'missing exact selector quote'
+          result = await runReasonNode(ctx, config, deps, await routeFor(options,limit), options.sessionId, signal,
+            [], input, undefined, system, { budget:planned.budget, limit },
+            '引用过短或与原文不符。重新比较并选择。quote 至少 3 个字符，优先抄决定选择的数值。代码很短时不要只引代码，可以照抄其附近连续原文。')
+          // The spawn hook validates the replacement again before any tool opens.
+        }
       }
       if (terminal && planned && !result.toolCalls) revisions.set(node.id, await revise(config, result))
       if (result.toolCalls) {

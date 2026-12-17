@@ -1,9 +1,10 @@
 /** Translate an untrusted model proposal to a bounded, read-only task graph. */
 import type { TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
-import { DISCOVERY, type DiscoveryRecord } from './discovery.ts'
+import { DISCOVERY, DISPATCH, type DiscoveryRecord } from './discovery.ts'
 import { BRANCH, type BranchRecord } from './branches.ts'
 import { CONTRACT, type Inferred, type Validation } from './answer-check.ts'
 import { learn, workload, type Family, type Sample } from './calibration.ts'
+import { dispatchCost } from './dispatch-cost.ts'
 import { COSTS, estimate, type Estimate } from './cost.ts'
 import { SOURCES } from './source-config.ts'
 import { z } from 'zod'
@@ -41,6 +42,7 @@ export const PLANNER_CONFIG_SCHEMA = z.strictObject({
   contract: CONTRACT.optional(),
   branch: BRANCH.optional(),
   discovery: DISCOVERY.optional(),
+  inferDispatch: DISPATCH.optional(),
   semantic: z.enum(['local', 'auto', 'model', 'independent']).default('local'),
   inference: z.boolean().default(true),
   sources: SOURCES,
@@ -159,13 +161,15 @@ export function familyOf(request: string): Family {
 
 export function chooseStrategy(config: PlannerConfig, request: string, hostLimit?: number, samples?: Sample[]): Decision {
   const job = workload(config, familyOf(request))
-  const cost = estimate(config, hostLimit, job.family === 'extract', samples && learn(job, samples))
+  const learned = samples && learn(job, samples)
+  const cost = estimate(config, hostLimit, job.family === 'extract', learned)
   const dag = (routeReason: string): Decision => ({ strategy: 'dag', routeReason, estimate: { ...cost, choice: 'planner' } })
   const direct = (routeReason: string): Decision => ({ strategy: 'direct', routeReason, estimate: { ...cost, choice: 'direct' } })
   if (config.discovery) {
-    const batch = config.discovery.dispatch === 'batch'
-    return { strategy:'dag', routeReason: batch ? '首批全部完成后再选择后续工具' : '触发输入就绪后立即选择并派发后续工具',
-      estimate:{ ...cost, choice:batch ? 'batch' : 'ready' } }
+    const dispatch = dispatchCost(config, config.discovery, cost.parallel, request, learned)
+    const prefix = config.discovery.dispatch === 'auto' ? '按预计收益选择，' : '指定调度，'
+    return { strategy:'dag', routeReason: prefix + (dispatch.choice === 'batch' ? '等待同层全部完成' : '触发输入就绪即决策'),
+      estimate:{ ...cost, dispatch, choice:dispatch.choice } }
   }
   if (config.strategy === 'dag') return dag('指定生成任务图')
   if (config.strategy === 'direct') return direct('指定一次读取全部输入')

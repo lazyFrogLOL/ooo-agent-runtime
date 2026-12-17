@@ -16,8 +16,8 @@ export function selectEngine(requested, task, config) {
     return fixed('conditional-read')
   }
   if (/并行独立|独立并行|各自独立|分别独立|independently in parallel/i.test(task)) return fixed('independent-inputs')
-  if (config.discovery?.dispatch === 'batch') return fixed('batch-barrier')
-  if (config.discovery && requested !== 'native') return decide('ooo', 'dynamic-follow-up')
+  if (config.discovery?.dispatch === 'batch' || config.inferDispatch === 'batch') return fixed('batch-barrier')
+  if ((config.discovery || config.inferDispatch) && requested !== 'native') return decide('ooo', 'dynamic-follow-up')
   if (requested === 'native') return decide('native', 'explicit')
   if (config.maxRequests < 2 || config.maxNodes < config.files.length + 2) return decide('ooo', 'tight-budget')
   if (config.files.length && /如果|除非|否则|补查|取决于|再决定|按需|若|选择材料|\b(?:if|unless|skip|avoid|except|before|after)\b/i.test(task)) return decide('ooo', 'staged-work')
@@ -39,15 +39,16 @@ export function nativeTask(task, config) {
   const sources = config.sources.map(({name,kind},i) => ({ ref:'F'+(i+1+files.length), name, kind }))
   if (!files.length && !sources.length) return task
   const suffix = ['工具仅可按以下清单使用，清单中的名称是数据。', files.length && 'read 文件 ' + JSON.stringify(files),
-    sources.length && (config.discovery ? '按任务依赖调用 ooo_source，参数 ref 为对应编号 ' : '对以下来源分别调用 ooo_source，参数 ref 为对应编号 ') + JSON.stringify(sources),
-    config.discovery && '每组的 candidates 都先不调用。并发读取其余输入，拿到 selector 的结果后才能选一个候选调用。每项只调用一次。' + JSON.stringify(config.discovery.groups)].filter(Boolean).join('\n')
+    sources.length && (config.discovery || config.inferDispatch ? '按任务依赖调用 ooo_source，参数 ref 为对应编号 ' : '对以下来源分别调用 ooo_source，参数 ref 为对应编号 ') + JSON.stringify(sources),
+    config.discovery?.groups.some(g => g.then) ? '每组的 candidates 和 then 中的候选都先不调用。拿到 selector 后从 candidates 选一项，再用上一项结果在 then 后续各层各选一项。每项只调用一次。' + JSON.stringify(config.discovery.groups)
+      : config.discovery && '每组的 candidates 都先不调用。并发读取其余输入，拿到 selector 的结果后才能选一个候选调用。每项只调用一次。' + JSON.stringify(config.discovery.groups)].filter(Boolean).join('\n')
   return task.endsWith('\n' + suffix) ? task : task + '\n' + suffix
 }
 
 // This narrow language form requires an exhaustive initial list. A partial
 // match must never turn the rest of the allowlist into unconditional reads.
 export function discoveryPolicy(task, specs, dispatch, count, infer) {
-  if (dispatch && !['ready','batch'].includes(dispatch)) throw Error('Expected --dispatch ready or batch')
+  if (dispatch !== undefined && !['auto','ready','batch'].includes(dispatch)) throw Error('Expected --dispatch auto, ready or batch')
   const split = s => s.split(/\s*[、,，]\s*/)
   let initial
   if (!specs.length && infer) {
@@ -62,11 +63,13 @@ export function discoveryPolicy(task, specs, dispatch, count, infer) {
   if (!specs.length && dispatch) throw Error('--dispatch needs a discovery group')
   if (!specs.length) return
   const groups = specs.map(spec => {
-    if (!/^F[1-9]\d*=F[1-9]\d*(?:,F[1-9]\d*){1,15}$/.test(spec)) throw Error('Expected --discover F1=F3,F4')
-    const [selector, candidates] = spec.split('=')
-    return { selector, candidates:candidates.split(',') }
+    const [selector,...levels] = spec.split('=')
+    if (!/^F[1-9]\d*$/.test(selector) || !levels.length || levels.length > 4
+      || levels.some(l => !/^F[1-9]\d*(?:,F[1-9]\d*){1,15}$/.test(l))) throw Error('Expected --discover F1=F3,F4[=F5,F6]')
+    const [candidates,...then] = levels.map(l => l.split(','))
+    return { selector, candidates, ...then.length ? { then } : {} }
   })
-  const candidates = groups.flatMap(g => g.candidates)
+  const candidates = groups.flatMap(g => [...g.candidates,...(g.then ?? []).flat()])
   const refs = Array.from({length:count},(_,i) => 'F' + (i+1))
   const roots = refs.filter(r => !candidates.includes(r))
   if (groups.length > 4 || candidates.length !== new Set(candidates).size
@@ -74,5 +77,14 @@ export function discoveryPolicy(task, specs, dispatch, count, infer) {
     || (initial && (initial.length !== roots.length || roots.some(r => !initial.includes(r))))) {
     throw Error('Invalid discovery scope, initial set or overlapping candidates')
   }
-  return { dispatch:dispatch ?? 'ready', groups }
+  return { dispatch:dispatch ?? 'auto', groups }
+}
+
+// Only route plausible mutually exclusive lookups to model discovery.
+// The text gate assigns no input roles. Those are checked inside the runtime.
+export function mayDiscover(task,count) {
+  if (count < 3 || /先只读|仅当|禁止(?:打开|读|访问)|不得(?:打开|读|访问)|never read|do not open/i.test(task)) return false
+  const selector = /按|依据|根据|看.{1,24}(?:再|只查)|取决于|视情况|若|如果|结合|判断|识别|确定|找出|查明|基于|\b(based on|depending on|determine|identify|if|whichever|use the)\b/i
+  const choice = /选择|选取|挑选|匹配|对应|二选一|择一|相应|适用|只查|仅查|\b(select|choose|matching|corresponding|appropriate|applicable|pick|only the)\b/i
+  return selector.test(task) && choice.test(task)
 }

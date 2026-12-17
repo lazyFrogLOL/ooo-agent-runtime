@@ -6,7 +6,7 @@ import type { PlannerConfig } from './planner.ts'
 // Conservative defaults: small reads rarely justify a second model request.
 const ms = z.number().int().min(0).max(3_600_000)
 export const COSTS = z.strictObject({
-  requestMs: ms.default(800), reasoningMs: ms.optional(), mergeMs: ms.default(650),
+  decisionMs: ms.optional(), requestMs: ms.default(800), reasoningMs: ms.optional(), mergeMs: ms.default(650),
   minSavingMs: ms.default(400), fileMs: ms.default(40), webMs: ms.default(1200),
   githubMs: ms.default(1200), mcpMs: ms.default(3500), testMs: ms.default(5000),
   maxParallel: z.number().int().min(1).max(10).default(4),
@@ -64,4 +64,4 @@ export function estimate(config: PlannerConfig, hostLimit = 10, simpleExtraction
     reasoningMs, mergeMs: c.mergeMs, minSavingMs: c.minSavingMs, split }
 }
 
-export type Estimate = ReturnType<typeof estimate> & { choice: 'direct' | 'split' | 'planner' | 'conditional' | 'batch' | 'ready' }
+export type Estimate = ReturnType<typeof estimate> & { dispatch?: import('./dispatch-cost.ts').DispatchEstimate; choice: 'direct' | 'split' | 'planner' | 'conditional' | 'batch' | 'ready' }
