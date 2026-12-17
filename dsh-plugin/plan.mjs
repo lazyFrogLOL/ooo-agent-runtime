@@ -31,7 +31,7 @@ function report(trace, mode, mock) {
   // Keep raw file contents, tool results and model responses out of graph exports.
   return {
     version: 3, mode, mock, outputNode, strategy, routeReason, planningRequests, repairReason, workerEffort: planning.workerEffort,
-    inferred: planning.inferred, lengthCheck: planning.lengthCheck, validation: planning.validation, estimate: planning.estimate,
+    isolatedWorkers: planning.isolatedWorkers, branch: planning.branch, inferred: planning.inferred, lengthCheck: planning.lengthCheck, validation: planning.validation, estimate: planning.estimate,
     timings: trace.traces?.map(({ id, kind, startedAt, settledAt }) => ({
       id, kind, startMs: startedAt - trace.startedAt, durationMs: settledAt - startedAt,
     })),
@@ -62,8 +62,10 @@ function format(graph) {
     lines.push(`篇幅 ${length} / ${limit} 字符${length > limit ? '（仍超限）' : ''}`)
   }
   const cost = graph.estimate
-  if (cost?.split) lines.push(`预计一次汇总 ${cost.directMs} ms，提前分析 ${cost.split.splitMs} ms，选择 ${cost.choice}`)
-  if (graph.validation) lines.push(`答案校验 ${graph.validation.passed ? '通过' : '仍有偏差'}，共 ${graph.validation.attempts.length} 次`)
+  if (graph.branch) lines.push(`条件分支 ${graph.branch.selector} → ${graph.branch.selected ?? graph.branch.status}`)
+  if (cost?.split && !graph.branch) lines.push(`预计一次汇总 ${cost.directMs} ms，提前分析 ${cost.split.splitMs} ms，选择 ${cost.choice}`)
+  if (graph.validation?.audit === 'pending') lines.push('交付前需模型复核')
+  else if (graph.validation) lines.push(`答案校验 ${graph.validation.passed ? '通过' : '仍有偏差'}，共 ${graph.validation.attempts.length} 次`)
   if (graph.repairReason) lines.push('已重新规划  ' + graph.repairReason)
   return [(graph.mock ? '[mock] ' : '') + graph.strategy + '  ' + graph.routeReason, ...lines,
     '输出节点  ' + (graph.finalOutputNode ?? graph.outputNode)].join('\n')
@@ -72,6 +74,7 @@ function format(graph) {
 async function main(host, tsx, action, args) {
   const installed = host === '--installed'
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    branch: { type: 'string' }, semantic: { type: 'string' },
     'no-calibration': { type: 'boolean' }, 'no-inference': { type: 'boolean' },
     sources: { type: 'string' }, costs: { type: 'string' }, contract: { type: 'string' }, schema: { type: 'string' },
     'allow-tests': { type: 'boolean' }, 'allow-proxy-dns': { type: 'boolean' },
@@ -87,10 +90,12 @@ async function main(host, tsx, action, args) {
     if (installed) console.log('Runs the installed Harness CLI in a temporary profile. No session resume.')
     console.log('--sources inputs.json adds approved public HTTPS, GitHub, read-only MCP and Node tests (requires --allow-tests).')
     console.log('--allow-proxy-dns additionally trusts 198.18.0.0/15 from a local DNS proxy. Never use on untrusted networks.')
+    console.log('--branch file.json enforces an exclusive local branch. The selector is the only initial input.')
+    console.log('--semantic auto|local|model. Auto adds a model audit for explicitly requested independent review. Local never does.')
     console.log('Use --no-inference to disable additional local answer rules. Explicit --schema or --contract takes precedence.')
     console.log('Uses local latency history under .ooo. --no-calibration or --costs disables reading and learning.')
     console.log('--costs profile.json sets latency estimates. --contract checks.json or --schema draft07.json validates final output.')
-    console.log('--strategy adaptive|dag|direct. Direct reads ALL supplied inputs. Direct preview uses no model.')
+    console.log('--strategy adaptive|dag|direct. Direct reads all inputs unless protected by a branch rule. Direct preview uses no model.')
     console.log('In DAG mode the provider receives the task and file names. Execution sends selected contents.')
     console.log('--max-requests counts planning, repairs and execution. --max-repairs 0|1 (default 1).')
     console.log('--max-output-tokens 8192 limits generated tokens across calls. --max-tokens 32768 stops on reported total.')
@@ -129,7 +134,9 @@ async function main(host, tsx, action, args) {
   if (values.mock && action === 'auto' && sources.some(s => s.kind !== 'test')) throw Error('Mock execution cannot call remote sources')
   if (sources.some(s => s.kind === 'test') && !values['allow-tests']) throw Error('Trusted Node tests require --allow-tests')
   const calibration = values.mock || values['no-calibration'] || costs !== undefined ? undefined : installed ? 'installed' : 'pinned'
-  const extensions = { contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
+  const branch = values.branch === undefined ? undefined : readConfig(values.branch)
+  const semantic = values.semantic ?? (values.mock ? 'local' : 'auto')
+  const extensions = { branch, semantic, contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
   const workspace = process.cwd()
   const mode = action === 'plan' ? 'preview' : 'execute'
   const dir = mkdtempSync(join(tmpdir(), 'ooo-plan-'))
@@ -146,8 +153,8 @@ async function main(host, tsx, action, args) {
     if (child.error) throw child.error
     if (child.status !== 0) {
       if (existsSync(failureTracePath)) {
-        const { strategy, routeReason, estimate, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, budget } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
-        if (values.json) console.log(JSON.stringify({ type: 'task_error', strategy, routeReason, estimate, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
+        const { strategy, routeReason, estimate, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, budget } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
+        if (values.json) console.log(JSON.stringify({ type: 'task_error', strategy, routeReason, estimate, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
         console.error(`失败前模型请求 ${budget.usage.requests} 次，已上报 ${budget.usage.reported} 次，输入 ${budget.usage.inputTokens} / 输出 ${budget.usage.outputTokens} tokens`)
       }
       if (child.stdout) {

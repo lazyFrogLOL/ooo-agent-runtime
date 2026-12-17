@@ -34,7 +34,7 @@ export async function pack(dir) {
   if (js.includes('TOOL_RUNTIME_SCHEDULER')) throw Error('Unexpected legacy tool import')
   writeFileSync(join(work, 'index.js'), js)
   const manifest = {
-    name: 'dsh-ooo-local', version: '0.0.1-alpha.5', type: 'module', main: 'index.js',
+    name: 'dsh-ooo-local', version: '0.0.1-alpha.8', type: 'module', main: 'index.js',
     private: true, license: 'MIT', engines: { dsh: compatible },
     peerDependencies: { '@deepseek-ai/dsh-llm': compatible, '@deepseek-ai/dsh-tools': compatible },
     dsh: { bundle: { patch: './cordis.patch.yml' } },

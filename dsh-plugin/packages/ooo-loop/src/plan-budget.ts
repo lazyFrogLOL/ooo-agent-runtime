@@ -1,10 +1,11 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { PlannerConfig } from './planner.ts'
 
-type Stage = 'plan' | 'repair' | 'reason'
+type Stage = 'plan' | 'repair' | 'reason' | 'retry' | 'audit'
 export interface RequestLimit {
   stage: Stage
   maxTokens: number
+  allocation?: { remaining: number; pending: number; reserved: number; equalShare: number }
   effort: 'low' | 'off'
 }
 interface Attempt extends RequestLimit {
@@ -44,17 +45,35 @@ export class PlanBudget {
 
   /** Output is capped on the wire. Total usage includes prompt and cached
    * tokens, known only after a call. Never estimate a missing receipt as 0. */
-  allowance(stage: Stage, pending: number): RequestLimit {
+  allowance(stage: Stage, pending: number, auditPending = false): RequestLimit {
     const { usage, limits } = this.snapshot()
     if (usage.requests + 1 + pending > limits.maxRequests) throw new Error('request budget exhausted')
     if (usage.requests !== usage.reported) throw new Error('missing token usage, cannot admit another request')
     const left = Math.min(limits.maxOutputTokens - usage.outputTokens,
       limits.maxTokens - usage.inputTokens - usage.outputTokens)
     if (left <= pending) throw new Error('token budget exhausted')
-    // Reserve an equal share for each known downstream step. Planning and
-    // repair need only a compact JSON object. Unspent tokens roll forward.
-    const maxTokens = Math.min(Math.floor(left / (1 + pending)), stage === 'reason' ? left : 2048)
-    return { stage, maxTokens, effort: stage === 'reason' ? this.workerEffort : 'off' }
+    const equalShare = Math.floor(left / (pending + 1))
+    if (stage === 'plan' || stage === 'repair' || stage === 'audit') {
+      return { stage, maxTokens: Math.min(equalShare, stage === 'audit' ? 768 : 2048), effort: 'off' }
+    }
+    // The last worker needs a real delivery slot. Give other pending workers
+    // headroom based on receipts, sharing equally when the budget is tiny.
+    const workers = pending - Number(auditPending)
+    const previous = this.attempts.filter(a => a.stage === 'reason' || a.stage === 'retry')
+    const spent = previous.map(a => a.usage?.outputTokens ?? 0)
+    const typical = spent.length ? Math.ceil(spent.reduce((a, b) => a + b, 0) / spent.length) : equalShare
+    const downstream = Math.min(equalShare, Math.max(384, Math.ceil(typical * 1.25)))
+    const reserved = workers > 0 ? Math.min(equalShare, 1024) + (workers - 1) * downstream : 0
+    const hold = reserved + (auditPending ? Math.min(768, equalShare) : 0)
+    // Bound borrowing to avoid starving later branches. Every new call
+    // recalculates this from actual output, total usage and newly spawned work.
+    const cap = workers === 0 ? left : Math.floor(equalShare * (stage === 'retry' ? 1.5 : 1.35))
+    const maxTokens = left < 1024 ? equalShare : Math.min(cap, left - hold)
+    // With a small worker allocation hidden reasoning can consume the
+    // entire slot before any evidence reaches its dependents.
+    const compact = workers > 0 && maxTokens < 768
+    return { stage, maxTokens, effort: stage === 'retry' || compact ? 'off' : this.workerEffort,
+      allocation: { remaining: left, pending, reserved: left - maxTokens, equalShare } }
   }
 
   begin(node: string, limit: RequestLimit) {

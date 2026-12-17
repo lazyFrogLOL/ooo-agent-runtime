@@ -194,3 +194,35 @@ test('preview exposes inferred checks without materializing input or calibration
   assert.equal(existsSync(join(cwd, '.ooo')), false)
   assert.doesNotMatch(JSON.stringify(graph), /PRIVATE_FIXTURE/)
 })
+
+test('an explicit branch gates direct mode even without natural-language inference', t => {
+  const { cwd, run, inputs } = fixture(t)
+  const rule = { kind: 'number', selector: 'F1', field: 'amount', op: 'gt', threshold: 25, target: 'F2' }
+  writeFileSync(join(cwd, 'branch.json'), JSON.stringify(rule))
+  for (const amount of [25, 26]) {
+    writeFileSync(join(cwd, 'north.txt'), JSON.stringify({ amount }))
+    const out = run('auto', ...inputs, '--json', '--strategy', 'direct', '--branch', 'branch.json',
+      '--no-inference', '--max-requests', '1', '根据规则概述材料')
+    assert.equal(out.status, 0, out.stderr)
+    const graph = out.stdout.trim().split('\n').map(line => JSON.parse(line)).find(e => e.type === 'task_graph')
+    assert.equal(graph.estimate.choice, 'conditional')
+    assert.equal(graph.branch.verified, true)
+    assert.equal(graph.branch.selected, amount > 25 ? 'F2' : undefined)
+    assert.equal(graph.usage.requests, 1)
+    const tools = nodes => nodes.filter(n => n.kind === 'tool').map(n => n.id)
+    assert.deepEqual(tools(graph.nodes), ['F1'])
+    assert.deepEqual(tools(graph.finalNodes), amount > 25 ? ['F1', 'F2'] : ['F1'])
+    assert.doesNotMatch(out.stdout, /PRIVATE_FIXTURE/)
+  }
+})
+
+test('mandatory review with a single request fails before reading files', t => {
+  const { run, inputs } = fixture(t)
+  const out = run('auto', ...inputs, '--json', '--strategy', 'direct', '--max-requests', '1',
+    '--semantic', 'model', '根据材料概述情况')
+  assert.equal(out.status, 1)
+  const graph = JSON.parse(out.stdout)
+  assert.equal(graph.usage.requests, 0)
+  assert.deepEqual(graph.attemptedInputs, [])
+  assert.doesNotMatch(out.stdout, /PRIVATE_FIXTURE/)
+})

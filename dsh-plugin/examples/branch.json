@@ -1,0 +1,8 @@
+{
+  "kind": "number",
+  "selector": "F1",
+  "field": "amount",
+  "op": "gt",
+  "threshold": 25,
+  "target": "F2"
+}

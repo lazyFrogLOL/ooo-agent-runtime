@@ -1,5 +1,6 @@
 /** Translate an untrusted model proposal to a bounded, read-only task graph. */
 import type { TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { BRANCH, type BranchRecord } from './branches.ts'
 import { CONTRACT, type Inferred, type Validation } from './answer-check.ts'
 import { learn, workload, type Family, type Sample } from './calibration.ts'
 import { COSTS, estimate, type Estimate } from './cost.ts'
@@ -37,6 +38,8 @@ export const PLANNER_CONFIG_SCHEMA = z.strictObject({
   costs: COSTS,
   calibration: z.enum(['installed', 'pinned']).optional(),
   contract: CONTRACT.optional(),
+  branch: BRANCH.optional(),
+  semantic: z.enum(['local', 'auto', 'model']).default('local'),
   inference: z.boolean().default(true),
   sources: SOURCES,
   allowTests: z.boolean().default(false),
@@ -65,6 +68,8 @@ export interface PlanningRecord {
   strategy: 'direct' | 'dag'
   routeReason: string
   estimate?: Estimate
+  branch?: BranchRecord | undefined
+  isolatedWorkers?: string[] | undefined
   validation?: Validation
   inferred?: Inferred | undefined
   planningRequests: number
@@ -124,7 +129,7 @@ function parse(text: string): unknown {
   }
 }
 
-function inputNode(config: PlannerConfig, id: string): DagNodeConfig {
+export function inputNode(config: PlannerConfig, id: string): DagNodeConfig {
   const index = Number(id.slice(1)) - 1
   const src = config.sources[index - config.files.length]
   if (source.test(id) && src) return {

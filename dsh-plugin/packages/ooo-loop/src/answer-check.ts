@@ -1,3 +1,7 @@
+import type { Branch } from './branches.ts'
+import { branchEvidence, branchFacts, commandContext, metricArrays, metricIssues, metricRows,
+  misplaced, RELATIONS, relationIssues, tableFacts } from './semantics.ts'
+import { parseAnswer } from './parse-json.ts'
 import { Ajv } from 'ajv'
 import { z } from 'zod'
 import { inferGoal, documentFacts, sourceFacts, recordOrigin } from './requirements.ts'
@@ -5,6 +9,7 @@ import type { PlannerConfig } from './planner.ts'
 
 const required = z.string().trim().min(1).max(800)
 export const CONTRACT = z.strictObject({
+  relations: RELATIONS.optional(),
   schema: z.record(z.string(), z.json()).optional(),
   requiredText: z.array(required).max(64).optional(),
   commands: z.array(required).max(16).optional(),
@@ -29,28 +34,13 @@ export interface Inferred {
   provenance: number
   commands: number
 }
-export type Validation = { checks: string[]; attempts: { node: string; issues: string[] }[]; passed: boolean }
-type Evidence = ReadonlyMap<string, string>
-
-// Parse first, then inspect the original key tokens: JSON.parse alone silently
-// overwrites duplicates, even when two differently escaped keys decode alike.
-function parseAnswer(raw: string): unknown {
-  const result: unknown = JSON.parse(raw)
-  const stack: Set<string>[] = []
-  for (const m of raw.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/gu)) {
-    const token = m[0]
-    if (token === '{') stack.push(new Set())
-    else if (token === '}') stack.pop()
-    else if (token.endsWith(':')) {
-      const key = JSON.parse(token.slice(0, -1)) as string
-      const keys = stack.at(-1)
-      if (!keys) throw new Error('unexpected key')
-      if (keys.has(key)) throw new Error('duplicate key')
-      keys.add(key)
-    }
-  }
-  return result
+export interface Validation {
+  checks: string[]
+  attempts: { node: string; issues: string[] }[]
+  passed: boolean
+  audit?: 'pending' | 'passed' | 'rejected' | 'unavailable'
 }
+type Evidence = ReadonlyMap<string, string>
 
 function compile(schema: Record<string, unknown>) {
   // Local draft-07 only. Never fetch/execute schemas from a model or tool.
@@ -87,12 +77,12 @@ function evidenceCommands(request: string, evidence: Evidence) {
   return full ? [full] : []
 }
 
-export function answerChecker(config: PlannerConfig, request: string) {
+export function answerChecker(config: PlannerConfig, request: string, branch?: Branch) {
   const spec = config.contract
   const goal = !spec && config.inference ? inferGoal(request) : undefined
   const automatic = !/(?:不要|禁止|无需|不能)(?:输出|返回)\s*JSON|(?:do not|never) (?:return|output)/i.test(request)
     && /(?:输出|返回)\s*(?:一个)?(?:合法的?|纯)?\s*JSON\s*对象|\b(?:return|output) (?:only )?(?:a |one )?(?:valid )?json object\b/i.test(request)
-  const schema = spec?.schema ?? goal?.schema ?? (!goal && automatic ? { type: 'object' } : spec?.fields ? {} : undefined)
+  const schema = spec?.schema ?? goal?.schema ?? (!goal && automatic ? { type: 'object' } : spec?.fields || spec?.relations ? {} : undefined)
   const validate = schema && compile(schema)
   const citations = spec?.citations ?? []
   if (citations.some(c => Number(c.source.slice(1)) > config.files.length + config.sources.length)) {
@@ -116,14 +106,16 @@ export function answerChecker(config: PlannerConfig, request: string) {
     const flags = facts?.flags ?? []
     const list = [...new Set([...(spec?.commands ?? goal?.commands ?? []),
       ...evidenceCommands(request, evidence), ...(facts?.commands ?? [])])]
+    const context = goal && !schema ? commandContext(request, evidence, config.files, list) : undefined
+    const rows = goal && !schema ? metricRows(request, evidence, config.files) : []
     const required = [...new Set([...(spec?.requiredText ?? goal?.require ?? []), ...names, ...flags])]
     if (inferred) Object.assign(inferred, {
       commands: list.length, versions: versions.length, flags: flags.length, quotes: quotes.length, provenance: origin ? 1 : 0,
     })
-    return { versions, list, required, quotes, origin }
+    return { versions, list, required, quotes, origin, context, rows }
   }
   function reminder(evidence: Evidence, whole?: number) {
-    const { versions, list, required, quotes, origin } = literals(evidence)
+    const { versions, list, required, quotes, origin, context, rows } = literals(evidence)
     const runtimes = versions.map(v => v.name + ' ' + v.value)
     const cap = Math.min(whole ?? Infinity, spec?.maxChars ?? Infinity)
     const fixed = [...new Set([...list, ...required, ...runtimes])]
@@ -137,9 +129,17 @@ export function answerChecker(config: PlannerConfig, request: string) {
         '不要标题、代码围栏或长句。以短语并列，命令集中列出。版本号及参数勿省略，来源放同一行。不要重复任何路径。',
         '只保留要求的事实，不要展开命令示例或背景。',
       ].join('') : ''
+    const selected = branch?.record.selected
     const supported = quotes.filter(c => evidence.get(c.source)?.includes(c.quote))
     return [
       schema && '交付一个符合此 JSON Schema 的纯 JSON 值，不能带代码围栏或重复键。' + JSON.stringify(schema),
+      branch && (selected ? '已核实条件成立，依据分支 ' + selected + ' 回答。' : '已核实未触发条件，不要猜测后续材料。'),
+      branch?.rule.kind === 'spawn-duration' && '仅检查 spawned 边箭头右侧的 tool，区分总时长差与工具重叠时长。',
+      context && '分别写清两个运行位置。根目录执行 ' + JSON.stringify(context.local)
+        + '。在 ' + context.dir + ' 内运行包级测试。运行位置与命令放在同一短句。',
+      rows.length && '按原表标题逐行列出每个项目，写明两列原值及百分点差。项目名及两份材料中需对照的不同指标标签 '
+        + JSON.stringify(rows.map(r => [r.name, ...r.labels])),
+      rows.length && /最后/.test(request) && '最后一句独立一行，尽量只写一句简短结论，不重复前面的数字或长英文名。',
       origin && '核对来源字段 ' + origin.field + '，逐文件定位指定记录，按题定顺序选择实际提供该记录的文件。',
       goal?.lines && '恰好输出 ' + String(goal.lines) + ' 个非空行。',
       goal?.markers && '每行必须带半角方括号的实际编号，不能只写来源名，不能虚构。可用的编号为 '
@@ -148,10 +148,12 @@ export function answerChecker(config: PlannerConfig, request: string) {
       goal?.numbers.length && '必须保留以下数字 ' + JSON.stringify(goal.numbers),
       runtimes.length && '这些版本要求均需保留，名称和版本号相邻 ' + JSON.stringify(runtimes),
       required.length && '必须逐字保留 ' + JSON.stringify(required),
-      list.length && goal && /付费|产生费用/.test(request) && '标明测试所在目录，区分免费与计费命令，保留必要参数。',
+      list.length && goal && /付费|产生费用/.test(request)
+        && '按实际运行目录分行，特别区分仓库入口与单独测试。分清免费命令、真实付费命令和需单独启用的测试。保留全部要求的文件名。',
       list.length && '以下命令必须作为原文完整引用，保留参数，禁止执行。' + JSON.stringify(list),
       supported.length && '逐项原文引用证据并在同一行标注对应的 [F编号]。' + JSON.stringify(supported),
       spec?.maxChars && '全文包含空白与标点最多 ' + String(spec.maxChars) + ' 个字符。',
+      compact && goal && '用最简短的清单。只写必要的命令和短语，文件名集中在末行。禁止添加命令参数示例和背景说明。',
       compact,
     ].filter(Boolean).join('\n')
   }
@@ -172,6 +174,30 @@ export function answerChecker(config: PlannerConfig, request: string) {
         }
       } catch {
         issues.push('json:invalid')
+      }
+    }
+    if (spec?.relations?.length) {
+      checks.add('relation')
+      const invalid = relationIssues(parsed, spec.relations)
+      issues.push(...invalid)
+      if (invalid.length) hints.push('检查数字字段间的计算关系和单位，重新核算。')
+    }
+    const decision = branch ? branchEvidence(branch, evidence) : undefined
+    if (branch) checks.add('branch')
+    if (goal?.schema && 'required' in goal.schema && parsed && typeof parsed === 'object') {
+      const facts = branch && decision ? branchFacts(request, branch, decision, evidence)
+        : [...tableFacts(request, config.files, evidence), ...metricArrays(request, evidence, config.files)]
+      for (const fact of facts) {
+        if (!goal.schema.required.includes(fact.field)) continue
+        checks.add('semantic')
+        const actual = (parsed as Record<string, unknown>)[fact.field]
+        const equal = Array.isArray(fact.value)
+          ? Array.isArray(actual) && actual.length === fact.value.length && fact.value.every((v, i) => actual[i] === v)
+          : actual === fact.value
+        if (!equal) {
+          issues.push('semantic:' + fact.field)
+          hints.push(fact.field + ' ' + fact.reason)
+        }
       }
     }
     if (spec?.fields && parsed !== undefined) {
@@ -202,7 +228,23 @@ export function answerChecker(config: PlannerConfig, request: string) {
         if (!matched) issues.push(kind + ':' + String(i))
       })
     }
-    const { versions, list, required, quotes, origin } = literals(evidence)
+    const { versions, list, required, quotes, origin, context, rows } = literals(evidence)
+    if (context) {
+      checks.add('directory')
+      if (misplaced(text, context)) {
+        issues.push('directory:conflict')
+        hints.push('将根目录入口与宿主包级测试拆成两句，分别标明工作目录。')
+      }
+    }
+    if (rows.length) {
+      checks.add('metric')
+      const errors = metricIssues(rows, text)
+      issues.push(...errors)
+      for (const error of errors) {
+        const row = rows[Number(error.split(':')[1])]
+        if (row) hints.push('检查此项，将两列原值及百分点差放在同一行，保留指标标签。绝对差以百分点表示，不要与相对增幅混用。' + JSON.stringify([row.name, ...row.labels]))
+      }
+    }
     if (origin && parsed && typeof parsed === 'object') {
       checks.add('provenance')
       if ((parsed as Record<string, unknown>)[origin.field] !== origin.file) {

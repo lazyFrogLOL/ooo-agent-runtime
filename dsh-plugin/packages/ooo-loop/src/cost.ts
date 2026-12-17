@@ -64,4 +64,4 @@ export function estimate(config: PlannerConfig, hostLimit = 10, simpleExtraction
     reasoningMs, mergeMs: c.mergeMs, minSavingMs: c.minSavingMs, split }
 }
 
-export type Estimate = ReturnType<typeof estimate> & { choice: 'direct' | 'split' | 'planner' }
+export type Estimate = ReturnType<typeof estimate> & { choice: 'direct' | 'split' | 'planner' | 'conditional' }

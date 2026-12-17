@@ -30,11 +30,13 @@ import { runToolNode, toolMode, visibleTools } from './dag-tools.ts'
 import { z } from 'zod'
 import { runOutOfOrder, TaskGraph, type NodeTrace, type OooNode } from './scheduler.ts'
 import { localHistory, observe, workload } from './calibration.ts'
+import { auditInstruction, needsAudit, verdict } from './audit.ts'
+import { isolatedWorkers, branchRule, evaluate, type Branch } from './branches.ts'
 import { answerChecker, type Validation } from './answer-check.ts'
 import { PlanBudget, type RequestLimit } from './plan-budget.ts'
 import { validatePlan, type DagConfig, type DagNodeConfig } from './graph-config.ts'
 import {
-  chooseStrategy, compilePlan, directPlan, familyOf, RepairablePlanError, expansionTool, expandSubtasks,
+  inputNode, chooseStrategy, compilePlan, directPlan, familyOf, RepairablePlanError, expansionTool, expandSubtasks,
   lengthConstraint, measuredLength, plannerInstructions, workerEffort, workerInstructions,
   type PlannerConfig, type PlanningRecord,
 } from './planner.ts'
@@ -95,6 +97,9 @@ interface Dependency {
  * Tool-call blocks are collected into the result instead of being executed
  * inline — executing them as spawned nodes is what keeps the core free.
  */
+class WorkerCutoff extends Error {}
+class EmptyAnswer extends Error {}
+
 async function runReasonNode(
   ctx: Context,
   config: DagNodeConfig,
@@ -157,6 +162,9 @@ async function runReasonNode(
         throw new Error(`dag node "${config.id}": incomplete model finish (${chunk.reason.kind})`)
       }
       if (chunk.reason.kind !== 'stop' && chunk.reason.kind !== 'tool-calls') {
+        if (chunk.reason.kind === 'max-tokens' && !toolCalls.length && usage && !open.size && meter?.limit.stage === 'reason') {
+          throw new WorkerCutoff('dag node "' + config.id + '": unsuccessful model finish (max-tokens)')
+        }
         const detail = chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted'
           ? ` [${chunk.reason.failure.code}] ${chunk.reason.failure.message}` : ''
         throw new Error(`dag node "${config.id}": unsuccessful model finish (${chunk.reason.kind})${detail}`)
@@ -178,7 +186,10 @@ async function runReasonNode(
   }
   signal.throwIfAborted()
   if (!finished) throw new Error(`dag node "${config.id}": missing model finish`)
-  if (!toolCalls.length && !output.trim()) throw new Error(`dag node "${config.id}": empty model response`)
+  if (!toolCalls.length && !output.trim()) {
+    const Failure = usage && meter?.limit.stage === 'reason' ? EmptyAnswer : Error
+    throw new Failure(`dag node "${config.id}": empty model response`)
+  }
   return { text: output, ...toolCalls.length > 0 ? { toolCalls } : {}, ...usage ? { usage } : {} }
 }
 
@@ -222,6 +233,9 @@ type PlannedRun = {
   planning: PlanningRecord
   budget: PlanBudget
   attemptedInputs: string[]
+  branch: Branch | undefined
+  audit: boolean
+  request: string
   checker: ReturnType<typeof answerChecker>
   length: ReturnType<typeof lengthConstraint>
 }
@@ -276,6 +290,18 @@ async function generatePlan(
 }
 
 // The direct route has a locally known graph. A preview should cost zero calls.
+function conditionalPlan(config: PlannerConfig, branch: Branch): GeneratedPlan {
+  const selector = inputNode(config, branch.rule.selector)
+  if (config.maxNodes < 2) throw new Error('conditional plan exceeds node budget')
+  return {
+    tracePath: config.tracePath, outputNode: 'answer', deferredInputs: branch.record.candidates,
+    nodes: [selector, { id: 'answer', name: '条件核对与交付', kind: 'reason', useInput: true, spawnTools: [],
+      prompt: '结合已提供的材料直接完成用户任务。条件已由执行器核查。只使用实际返回的分支证据。',
+      arguments: {}, dependsOn: [selector.id] }],
+    maxSpawnDepth: config.maxSpawnDepth, maxSpawnedCalls: config.maxSpawnedCalls,
+  }
+}
+
 function directPreview(dag: GeneratedPlan, runtime: DagRuntime): DagAnswer {
   const text = JSON.stringify({ outputNode: dag.outputNode, nodes: dag.nodes })
   const capture = new AssistantStreamAccumulator()
@@ -296,9 +322,13 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
   const request = (runtime.input ?? []).flatMap(m => m.role === 'user'
     ? m.content.flatMap(b => b.type === 'text' ? [b.text] : []) : []).join('\n')
   const history = localHistory(config, runtime.provider, runtime.model)
-  const decision = chooseStrategy(config, request, runtime.maxParallelTools, history?.samples)
+  const audit = needsAudit(config, request)
+  // Reserve the required review before considering splits or planning repairs.
+  const routing = audit ? { ...config, maxRequests: (config.maxRequests ?? config.maxNodes + 1) - 1 } : config
+  const decision = chooseStrategy(routing, request, runtime.maxParallelTools, history?.samples)
   const effort = workerEffort(decision.estimate.choice === 'planner' ? 'dag' : 'direct', request)
   const budget = new PlanBudget(config, effort)
+  let branch: Branch | undefined
   let inferred: PlanningRecord['inferred']
   let validation: Validation | undefined
   const attemptedInputs: string[] = []
@@ -306,40 +336,62 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
   try {
     signal.throwIfAborted()
     const preview = config.mode === 'preview'
-    const checker = answerChecker(config, request)
+    branch = branchRule(config, request)
+    if (branch && config.strategy !== 'dag') {
+      decision.estimate.choice = 'conditional'
+      decision.strategy = 'dag'
+      decision.routeReason = '本地条件判断，只读取命中的分支'
+    }
+    const checker = answerChecker(config, request, branch)
     inferred = checker.inferred
     validation = checker.validation
+    if (!preview && audit && (routing.maxRequests ?? 0) < (decision.estimate.choice === 'planner' ? 2 : 1)) {
+      throw new Error('request budget cannot cover mandatory review')
+    }
+    if (audit) validation.audit = 'pending'
     const { choice, split } = decision.estimate
-    const generated = choice !== 'planner'
-      ? { dag: directPlan(config, choice === 'split' ? split?.early : []) as GeneratedPlan, planningRequests: 0 }
-      : await generatePlan(bounded, config, budget, preview)
+    const generated = choice === 'conditional' && branch
+      ? { dag: conditionalPlan(config, branch), planningRequests: 0 }
+      : choice !== 'planner'
+        ? { dag: directPlan(config, choice === 'split' ? split?.early : []) as GeneratedPlan, planningRequests: 0 }
+        : await generatePlan(bounded, routing, budget, preview)
     const { dag, answer, ...meta } = generated
+    if (branch) {
+      const tools = dag.nodes.filter(n => n.kind === 'tool')
+      if (tools.length !== 1 || tools[0]?.id !== branch.rule.selector) throw new Error('unsafe initial conditional read set')
+      dag.deferredInputs = branch.record.candidates
+    }
     requireInputs(runtime.ctx, dag.nodes)
     const planning: PlanningRecord = {
-      startedAt, endedAt: Date.now(), workerEffort: effort, ...decision, ...meta, inferred, outputNode: dag.outputNode, nodes: dag.nodes,
+      startedAt, endedAt: Date.now(), workerEffort: effort, ...decision, ...meta, inferred,
+      branch: branch?.record, outputNode: dag.outputNode, nodes: dag.nodes,
+      isolatedWorkers: choice === 'planner' && !branch && !dag.deferredInputs?.length
+        ? isolatedWorkers(config, request, dag.nodes, dag.outputNode) : undefined,
       ...dag.fusedTasks ? { fusedTasks: dag.fusedTasks } : {},
       ...dag.deferredInputs ? { deferredInputs: dag.deferredInputs } : {},
     }
     record = planning
     signal.throwIfAborted()
     if (preview) {
+      if (audit) planning.validation = checker.validation
       await writeFile(config.tracePath, JSON.stringify({ planning, budget: budget.snapshot() }), { mode: 0o600 })
       signal.throwIfAborted()
       runtime.onAnswer?.(answer ?? directPreview(dag, bounded))
       return
     }
     // Reject plans without enough remaining budget before opening any inputs.
-    budget.allowance('reason', dag.nodes.filter(n => n.kind === 'reason').length - 1)
+    budget.allowance('reason', dag.nodes.filter(n => n.kind === 'reason').length - 1 + Number(audit), audit)
     const length = lengthConstraint(request)
     const trace = await executeDag({ ...bounded, dag, maxParallelTools: decision.estimate.parallel },
-      { config, planning, budget, length, checker, attemptedInputs })
+      { config, planning, budget, length, checker, branch, audit, request, attemptedInputs })
     if (history && !signal.aborted) {
       const row = observe(workload(config, familyOf(request)), trace)
       if (row) history.append(row)
     }
   } catch (error) {
     if (config.failureTracePath) {
-      const summary = { ...decision, inferred, validation, attemptedInputs, lengthCheck: record?.lengthCheck,
+      const summary = { ...decision, branch: branch?.record, inferred, validation, attemptedInputs,
+        lengthCheck: record?.lengthCheck,
         elapsedMs: Date.now() - startedAt, budget: budget.snapshot() }
       await writeFile(config.failureTracePath, JSON.stringify(summary), { mode: 0o600 }).catch(() => {})
     }
@@ -396,9 +448,11 @@ async function executeDag(
   // Reserve the initial graph's requests now so early expansions cannot spend
   // the budget required to run a later branch or publish the final answer.
   let pendingReasons = dag.nodes.filter(node => node.kind === 'reason').length
+  let auditDue = !!planned?.audit
+  let retried = false
   let spareRequests = planned
     ? (planned.config.maxRequests ?? planned.config.maxNodes + 1)
-      - planned.planning.planningRequests - pendingReasons
+      - planned.planning.planningRequests - pendingReasons - Number(auditDue)
     : 0
 
   const resolveConfig = (id: string): DagNodeConfig => {
@@ -413,7 +467,8 @@ async function executeDag(
   let includeEvidence = false
   const evidenceFor = (id: string) => new Map(ancestorCone(id)
     .filter(key => resolveConfig(key).kind === 'tool').map(key => [key, resultOf(key).text]))
-  function revise(parent: DagNodeConfig, result: NodeResult): OooNode<NodeResult>[] {
+  const revisions = new Map<string, OooNode<NodeResult>[]>()
+  async function revise(parent: DagNodeConfig, result: NodeResult): Promise<OooNode<NodeResult>[]> {
     const root = original.get(parent.id) ?? parent
     if (!planned || root.id !== dag.outputNode) return []
     const { config, budget, length, checker, planning } = planned
@@ -435,23 +490,63 @@ async function executeDag(
     if (maxChars && count > maxChars) {
       shorten += `全文实有 ${count} 个字符，须压缩至 ${maxChars} 字符以内，计入空格、换行和标点。`
     }
-    const { strict, issues, hints } = checker.check(parent.id, result.text, evidenceFor(parent.id), tooLong)
+    const evidence = evidenceFor(parent.id)
+    const checked = checker.check(parent.id, result.text, evidence, tooLong)
+    const { issues, hints } = checked
+    const strict = checked.strict || planned.audit
+    // When both an edit and its re-audit fit, combine form and factual
+    // feedback into one revision. Avoid wasting a call on unusable drafts.
+    const reviewDraft = !revisionId && spareRequests >= 2 && config.maxRepairs && !checker.inferred?.schema
+      && issues.every(code => code === 'length' || /^(?:command|text|version):/.test(code))
+    if (planned.audit && (!issues.length || reviewDraft)) {
+      // Never let a provisional local pass escape on a failed or malformed audit.
+      const review = checker.validation
+      if (!review.attempts.length || review.attempts.at(-1)?.node !== parent.id) {
+        review.attempts.push({ node: parent.id, issues })
+      }
+      review.checks.push('audit')
+      review.passed = false
+      review.audit = 'unavailable'
+      const limit = budget.allowance('audit', pendingReasons)
+      const route = await routeFor(options, limit)
+      const reviewNode: DagNodeConfig = {
+        kind: 'reason', name: '独立验收', id: parent.id + '-audit', dependsOn: [], arguments: {},
+        prompt: JSON.stringify({ task: planned.request, sources: Object.fromEntries(evidence), draft: result.text }),
+      }
+      const response = await runReasonNode(ctx, reviewNode, [], route, options.sessionId, signal, [], [], undefined,
+        auditInstruction, { budget, limit })
+      if (!response.usage || response.toolCalls) throw new Error('invalid audit response or missing usage')
+      auditDue = false
+      let approved = false
+      try {
+        const feedback = verdict(response.text, planned.request, evidence)
+        approved = !feedback.issues.length
+        issues.push(...feedback.issues)
+        hints.push(...feedback.hints)
+      } catch {
+        throw new Error('invalid or ungrounded semantic audit')
+      }
+      review.passed = !issues.length
+      review.audit = approved ? 'passed' : 'rejected'
+    }
     if (checker.validation.checks.length) planning.validation = checker.validation
     if (!issues.length) return []
     const { usage, limits } = budget.snapshot()
     const room = Math.min(limits.maxOutputTokens - usage.outputTokens,
       limits.maxTokens - usage.inputTokens - usage.outputTokens)
+    const auditCost = Number(planned.audit && !auditDue)
     const canEdit = !revisionId && config.maxRepairs && (strict || config.strategy === 'adaptive')
-      && spareRequests > 0 && configById.size + spawnedConfigs.size < config.maxNodes
+      && spareRequests > auditCost && configById.size + spawnedConfigs.size < config.maxNodes
       && result.usage && room >= (strict ? 1 : Math.min(2048, Math.max(256, result.usage.outputTokens)))
       && !issues.some(issue => issue.startsWith('evidence:'))
     if (!canEdit) {
+      if (checker.validation.audit === 'pending') checker.validation.audit = 'unavailable'
       if (strict) throw new Error('answer validation failed: ' + issues.join(', '))
       return [] // Inferred length alone retains the legacy advisory behavior.
     }
     const id = parent.id + '-edit'
     const name = '校正最终答案'
-    includeEvidence = issues.some(issue => !/^(length$|command:|text:)/.test(issue))
+    includeEvidence = planned.audit || issues.some(issue => !/^(length$|command:|text:)/.test(issue))
     const edit: DagNodeConfig = {
       id, name, kind: 'reason', arguments: {}, useInput: true, dependsOn: [parent.id], spawnTools: [],
       prompt: ['重新核对原始任务和已有事实，修复草稿。只返回完整成稿，不解释修改过程。',
@@ -461,7 +556,9 @@ async function executeDag(
       ].filter(Boolean).join('\n'),
     }
     pendingReasons++
-    spareRequests--
+    spareRequests -= 1 + auditCost
+    auditDue = planned.audit
+    if (planned.audit) checker.validation.audit = 'pending'
     revisionId = id
     spawnedConfigs.set(id, edit)
     original.set(id, root)
@@ -472,7 +569,7 @@ async function executeDag(
   const buildSpawn = (parent: DagNodeConfig) =>
     (result: NodeResult): OooNode<NodeResult>[] => {
       const calls = result.toolCalls ?? []
-      if (calls.length === 0) return revise(parent, result)
+      if (calls.length === 0) return revisions.get(parent.id) ?? []
       const nextDepth = (depth.get(parent.id) ?? 0) + 1
       if (nextDepth > maxDepth || callsByNode.size + calls.length > maxCalls) {
         throw new Error(`dag node "${parent.id}": spawn budget exceeded`)
@@ -564,13 +661,42 @@ async function executeDag(
       return nodes
     }
 
+  const forbidden = new Set([...(planned?.request ?? '').matchAll(/(?:禁止|不得|请勿|不要)(?:打开|读取|查阅)\s*([\w./-]+\.\w+)/g)]
+    .map(match => match[1]))
+  const branch = planned?.branch
+  function selectInput(result: NodeResult): OooNode<NodeResult>[] {
+    if (!planned || !branch) throw new Error('missing branch policy')
+    const { rule, record } = branch
+    let selected: string | undefined
+    try {
+      selected = evaluate(rule, result.text).selected
+    } catch {
+      record.status = 'invalid'
+      throw new Error('cannot establish branch from complete selector evidence')
+    }
+    if (!selected) {
+      record.status = 'skipped'
+      return []
+    }
+    record.status = 'selected'
+    record.selected = selected
+    if (!maxDepth || !maxCalls || configById.size + 1 > planned.config.maxNodes) {
+      throw new Error('conditional read exceeds node or spawn budget')
+    }
+    const child = { ...inputNode(planned.config, selected), dependsOn: [rule.selector] }
+    requireInputs(ctx, [child])
+    spawnedConfigs.set(selected, child)
+    graph.rerouteDependents(rule.selector, selected)
+    return [{ id: selected, name: child.name, kind: 'tool', effect: 'pure', dependsOn: child.dependsOn }]
+  }
+
   graph.add(...dag.nodes.map((node): OooNode<NodeResult> => ({
     id: node.id,
     name: node.name,
     kind: node.kind,
     dependsOn: [...node.dependsOn],
     ...node.effect === undefined ? {} : { effect: node.effect },
-    ...node.kind === 'reason' ? { spawn: buildSpawn(node) } : {},
+    ...node.kind === 'reason' ? { spawn: buildSpawn(node) } : node.id === branch?.rule.selector ? { spawn: selectInput } : {},
   })))
 
   /**
@@ -608,10 +734,11 @@ async function executeDag(
   const outcome = await runOutOfOrder<NodeResult>(graph, {
     runReason: async (node) => {
       const config = resolveConfig(node.id)
+      const terminal = (original.get(node.id) ?? config).id === dag.outputNode
       const meter = planned
-        ? { budget: planned.budget, limit: planned.budget.allowance('reason', --pendingReasons) }
+        ? { budget: planned.budget, limit: planned.budget.allowance('reason', --pendingReasons + Number(auditDue), auditDue) }
         : undefined
-      const route = await routeFor(options, meter?.limit)
+      let route = await routeFor(options, meter?.limit)
       const eligible = new Set<string>()
       const editing = node.id === revisionId
       const deps = (editing && !includeEvidence ? config.dependsOn : ancestorCone(node.id)).map((id): Dependency => {
@@ -630,21 +757,40 @@ async function executeDag(
         return { id, name: dep.name, result, call: { id: call.id, name: dep.tool, arguments: dep.arguments } }
       })
       const allowCalls = (depth.get(node.id) ?? 0) < maxDepth && callsByNode.size < maxCalls
-      const terminal = (original.get(node.id) ?? config).id === dag.outputNode
       const tools = planned
-        ? !editing && allowCalls && node.spawn && spareRequests >= 2 && configById.size + spawnedConfigs.size + 2 <= planned.config.maxNodes
+        ? !branch && !planned.planning.isolatedWorkers && !editing && allowCalls && node.spawn && spareRequests >= 2
+          && configById.size + spawnedConfigs.size + 2 <= planned.config.maxNodes
           ? [expansionTool(planned.config)] : []
         : allowCalls && eligible.size > 0
           ? visibleTools(ctx).filter(tool => eligible.has(tool.name))
           : []
-      const capture = terminal ? new AssistantStreamAccumulator() : undefined
-      const result = await runReasonNode(ctx, config, deps, route, options.sessionId, signal, tools,
-        config.useInput ? options.input ?? [] : [], capture,
-        planned ? workerInstructions(planned.config, terminal) : undefined, meter,
-        planned && terminal ? [
-          editing ? config.prompt : planned.length?.reminder,
-          planned.checker.reminder(evidenceFor(node.id), planned.length?.scope === 'whole' ? planned.length.limit : undefined),
-        ].filter(Boolean).join('\n') : undefined)
+      let capture = terminal ? new AssistantStreamAccumulator() : undefined
+      const reminder = planned && terminal ? [
+        editing ? config.prompt : '', planned.length?.reminder,
+        planned.checker.reminder(evidenceFor(node.id), planned.length?.scope === 'whole' ? planned.length.limit : undefined),
+      ].filter(Boolean).join('\n') : undefined
+      const input = config.useInput ? options.input ?? [] : []
+      const system = planned ? workerInstructions(planned.config, terminal) : undefined
+      let result: NodeResult
+      try {
+        result = await runReasonNode(ctx, config, deps, route, options.sessionId, signal, tools, input, capture, system, meter, reminder)
+      } catch (error) {
+        // A completed empty answer has no draft to edit. A cutoff is
+        // recoverable only for intermediate work. Both require a receipt.
+        const blank = error instanceof EmptyAnswer && terminal && !editing
+        const cutoff = error instanceof WorkerCutoff && !terminal && pendingReasons > 0
+        if (!(blank || cutoff) || !planned?.config.maxRepairs || retried || spareRequests < 1) throw error
+        const limit = planned.budget.allowance('retry', pendingReasons + Number(auditDue), auditDue)
+        if (limit.maxTokens < 128) throw error
+        route = await routeFor(options, limit)
+        capture = blank ? new AssistantStreamAccumulator() : undefined
+        spareRequests--
+        retried = true
+        result = await runReasonNode(ctx, config, deps, route, options.sessionId, signal, [], input, capture,
+          system, { budget: planned.budget, limit }, blank ? reminder : '仅返回关键数值和依据，省略推导。不调用工具。')
+        if (result.toolCalls) throw new Error('retry cannot expand the graph')
+      }
+      if (terminal && planned && !result.toolCalls) revisions.set(node.id, await revise(config, result))
       if (result.toolCalls) {
         if (editing || !node.spawn) throw new Error('a delegated check cannot expand the graph')
         offered.set(node.id, new Set(tools.map(tool => tool.name)))
@@ -655,6 +801,7 @@ async function executeDag(
     runTool: async (node) => {
       const config = resolveConfig(node.id)
       if (planned) {
+        if (forbidden.has(config.name)) throw new Error('input explicitly forbidden by task')
         // Resolve again at admission. A replaced symlink must not expand the
         // approved CLI scope between model planning and tool execution.
         if (config.tool === 'read' && planned.config.workspace) {
@@ -663,6 +810,9 @@ async function executeDag(
             throw new Error('planned input is no longer a regular workspace file')
           }
           signal.throwIfAborted()
+        }
+        if (branch && node.id !== branch.rule.selector && node.id !== branch.record.selected) {
+          throw new Error('unmatched branch access')
         }
         requireInputs(ctx, [config])
         planned.attemptedInputs.push(node.id)

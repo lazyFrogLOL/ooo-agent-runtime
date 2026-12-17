@@ -70,6 +70,7 @@ export function observe(job: Workload, trace: DagTraceFile, now = Date.now()): S
   const { budget, planning } = trace
   const estimate = planning?.estimate
   if (!budget || !estimate || !budget.usage.requests || budget.usage.reported !== budget.usage.requests
+    || budget.attempts.some(a => a.stage === 'retry' || a.stage === 'audit')
     || planning.validation?.passed === false || planning.repairReason || (planning.validation?.attempts.length ?? 0) > 1) return
   const elapsed = new Map(trace.traces.map(t => [t.id, t.settledAt - t.startedAt]))
   const tools = job.tools.flatMap((id, i) => {
@@ -80,7 +81,7 @@ export function observe(job: Workload, trace: DagTraceFile, now = Date.now()): S
   const answer = elapsed.get('answer')
   // Only compare like-for-like local topologies. Planner/expansion calls have
   // different prompts, context and output lengths. Their tool timings still count.
-  if (estimate.choice !== 'planner' && answer !== undefined) {
+  if ((estimate.choice === 'direct' || estimate.choice === 'split') && answer !== undefined) {
     const times = budget.attempts.flatMap(a => a.firstTokenMs === undefined ? [] : [a.firstTokenMs])
     if (times.length) row.first = median(times)
     if (estimate.choice === 'direct') row.direct = answer
