@@ -35,6 +35,18 @@ OOO_TEST_INSTALLED=1 node --test dsh-plugin/plan.test.mjs
   "根据所给文件输出 JSON 对象。对应关系 amount=F1#/amount。"
 ```
 
+### 让慢工具和后续查询重叠
+
+假设 F1 返回 GitHub 仓库的主语言，F2 查询云函数资源规格。F1 就绪后即可让模型按主语言选择 F3 或 F4 的运行时文档。所选工具在运行中加入图，最终汇总同时等待它和 F2，未选文档不会请求。
+
+```bash
+./ooo harness plan --mock --engine auto --json \
+  --sources dsh-plugin/examples/discovery.json \
+  "先并行读取 F1、F2。根据 F1 从 F3、F4 中选择一项。按仓库主语言选择运行时文档，JavaScript 查 F3，Python 查 F4。结合 F2 报告最大实例内存。"
+```
+
+把 `plan --mock` 换成 `auto` 可用本机真实模型执行，会访问 GitHub、Microsoft Learn 并产生 API 费用。自由描述任务时，用 `--discover F1=F3,F4` 显式标记选择关系。默认 `--dispatch ready`，用 `--dispatch batch` 对照等首批全部完成再做决策的耗时。可从 `discoveries`、`timings` 和 `finalNodes` 查看实际重叠、运行中派发和最终依赖。[规则与边界](dsh-plugin/PLANNING.md#动态派发后续工具)
+
 ### 成本调度和交付验收
 
 `--sources` 支持公开网页、GitHub 仓库与 Issue、只读远程 MCP 和明确授权的本地 Node 测试。外部访问和测试运行均须提供清单。测试必须额外传 `--allow-tests`，只运行可信代码。旧版开发工作区需重新运行一次 `./ooo setup`。详见[配置、样例和限制](dsh-plugin/PLANNING.md)。

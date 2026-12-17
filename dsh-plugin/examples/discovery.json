@@ -1,0 +1,34 @@
+[
+  {
+    "name": "upstream",
+    "kind": "github",
+    "repo": "Azure/azure-functions-python-worker"
+  },
+  {
+    "name": "flex",
+    "kind": "mcp",
+    "url": "https://learn.microsoft.com/api/mcp",
+    "tool": "microsoft_docs_search",
+    "arguments": {
+      "query": "Azure Functions Flex Consumption instance memory sizes supported"
+    }
+  },
+  {
+    "name": "nodejs",
+    "kind": "mcp",
+    "url": "https://learn.microsoft.com/api/mcp",
+    "tool": "microsoft_docs_search",
+    "arguments": {
+      "query": "Azure Functions supported languages Node.js 22 expected end of support date"
+    }
+  },
+  {
+    "name": "python",
+    "kind": "mcp",
+    "url": "https://learn.microsoft.com/api/mcp",
+    "tool": "microsoft_docs_search",
+    "arguments": {
+      "query": "Azure Functions supported languages Python 3.12 expected end of support date"
+    }
+  }
+]

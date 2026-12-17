@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, statSync, existsSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { selectEngine } from './installed/engine.mjs'
+import { discoveryPolicy, selectEngine } from './installed/engine.mjs'
 import { checkedFiles, launchGraph } from './cli-common.mjs'
 
 // A repeatable offline transport fixture. This plan deliberately leaves the
@@ -26,13 +26,29 @@ function fixture(files) {
   ]
 }
 
+function dispatchReport(planning, spans) {
+  if (!planning.discoveries || !spans) return planning.discoveries
+  const times = new Map(spans.map(s => [s.id,s]))
+  const barrier = Math.max(...planning.nodes.filter(n => n.kind === 'tool').map(n => times.get(n.id).settledAt))
+  return planning.discoveries.map(d => {
+    const child = times.get(d.selected)
+    const trigger = times.get(d.selector)
+    const decision = times.get(d.id)
+    return { ...d, decisionMs:decision.settledAt - decision.startedAt,
+      afterSelectorMs:child.startedAt - trigger.settledAt,
+      beforeBarrierMs:Math.max(0,barrier - child.startedAt),
+      overlapMs:Math.max(0,Math.min(child.settledAt,barrier) - child.startedAt) }
+  })
+}
+
 function report(trace, mode, mock) {
   const { planning, graph, budget, makespanMs, spawned } = trace
   const { startedAt, endedAt, outputNode, nodes, strategy, routeReason, planningRequests, repairReason } = planning
   // Keep raw file contents, tool results and model responses out of graph exports.
   return {
     version: 3, mode, mock, outputNode, strategy, routeReason, planningRequests, repairReason, workerEffort: planning.workerEffort,
-    isolatedWorkers: planning.isolatedWorkers, branch: planning.branch, inferred: planning.inferred, lengthCheck: planning.lengthCheck, validation: planning.validation, estimate: planning.estimate,
+    discoveries: dispatchReport(planning,trace.traces), isolatedWorkers: planning.isolatedWorkers, branch: planning.branch, inferred: planning.inferred, lengthCheck: planning.lengthCheck, validation: planning.validation,
+    estimate: planning.discoveries ? { choice:planning.estimate.choice, parallel:planning.estimate.parallel } : planning.estimate,
     timings: trace.traces?.map(({ id, kind, startedAt, settledAt }) => ({
       id, kind, startMs: startedAt - trace.startedAt, durationMs: settledAt - startedAt,
     })),
@@ -63,9 +79,10 @@ function format(graph) {
     const length = revised ?? original
     lines.push(`篇幅 ${length} / ${limit} 字符${length > limit ? '（仍超限）' : ''}`)
   }
+  for (const d of graph.discoveries ?? []) lines.push('动态选择  ' + d.selector + ' → ' + (d.selected ?? d.candidates.join(' / ')))
   const cost = graph.estimate
   if (graph.branch) lines.push(`条件分支 ${graph.branch.selector} → ${graph.branch.selected ?? graph.branch.status}`)
-  if (cost?.split && !graph.branch) lines.push(`预计一次汇总 ${cost.directMs} ms，提前分析 ${cost.split.splitMs} ms，选择 ${cost.choice}`)
+  if (cost?.split && !graph.branch && !graph.discoveries) lines.push(`预计一次汇总 ${cost.directMs} ms，提前分析 ${cost.split.splitMs} ms，选择 ${cost.choice}`)
   if (graph.validation?.audit === 'pending') lines.push('交付前需模型复核')
   else if (graph.validation) lines.push(`答案校验 ${graph.validation.passed ? '通过' : '仍有偏差'}，共 ${graph.validation.attempts.length} 次`)
   if (graph.repairReason) lines.push('已重新规划  ' + graph.repairReason)
@@ -76,6 +93,7 @@ function format(graph) {
 async function main(host, tsx, action, args) {
   const installed = host === '--installed'
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    discover:{ type:'string', multiple:true, default:[] }, dispatch:{ type:'string' },
     engine: { type: 'string' }, branch: { type: 'string' }, semantic: { type: 'string' },
     'no-calibration': { type: 'boolean' }, 'no-inference': { type: 'boolean' },
     sources: { type: 'string' }, costs: { type: 'string' }, contract: { type: 'string' }, schema: { type: 'string' },
@@ -91,6 +109,8 @@ async function main(host, tsx, action, args) {
     console.log(`Usage: ./ooo ${installed ? 'harness ' : ''}${action} [--file FILE]... [--model ID] [--max-nodes N] [--max-requests N] [--graph NEW.json] [--json] [--mock] "task"`)
     if (installed) console.log('Runs the installed Harness CLI in a temporary profile. No session resume.')
     if (installed) console.log('--engine auto|native|ooo. Auto uses the stock loop for open tasks and OOO for policies, structured results or approved external tools.')
+    console.log('--discover F1=F3,F4 selects one deferred source after F1. Repeat for independent groups. All non-candidates start immediately.')
+    console.log('--dispatch ready|batch. Ready acts on the selector immediately. Batch waits for all initial tools.')
     console.log('--sources inputs.json adds approved public HTTPS, GitHub, read-only MCP and Node tests (requires --allow-tests).')
     console.log('--allow-proxy-dns additionally trusts 198.18.0.0/15 from a local DNS proxy. Never use on untrusted networks.')
     console.log('--branch file.json enforces an exclusive local branch. The selector is the only initial input.')
@@ -109,7 +129,8 @@ async function main(host, tsx, action, args) {
   if (values.model !== undefined && !/^[a-z0-9][a-z0-9._:/-]*$/i.test(values.model)) throw Error('Invalid model ID')
   const task = positionals.join(' ').trim()
   if (!task || task === '-') throw Error(`Provide the task as text. See ./ooo ${action} --help`)
-  const strategy = values.strategy ?? (values.mock && !values.engine ? 'dag' : 'adaptive')
+  const previewDiscovery = values.discover.length || values.dispatch || /^请?先并行(?:读取|查询|调用)\s*F\d+/.test(task)
+  const strategy = values.strategy ?? (values.mock && !values.engine && !previewDiscovery ? 'dag' : 'adaptive')
   if (!['direct', 'dag', 'adaptive'].includes(strategy)) throw Error('Expected --strategy adaptive, direct or dag')
   function limit(key, fallback, max, min = 1) {
     const n = values[key] === undefined ? fallback : Number(values[key])
@@ -139,7 +160,10 @@ async function main(host, tsx, action, args) {
   const calibration = values.mock || values['no-calibration'] || costs !== undefined ? undefined : installed ? 'installed' : 'pinned'
   const branch = values.branch === undefined ? undefined : readConfig(values.branch)
   const semantic = values.semantic ?? (values.mock ? 'local' : 'auto')
-  const extensions = { branch, semantic, contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
+  const discovery = discoveryPolicy(task, values.discover, values.dispatch, files.length + sources.length, !values['no-inference'])
+  if (discovery && (branch !== undefined || strategy !== 'adaptive')) throw Error('Discovery requires adaptive strategy and no --branch')
+  if (discovery && values.mock && action === 'auto') throw Error('Use plan --mock to preview discovery. Execution needs a real decision')
+  const extensions = { discovery, branch, semantic, contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
   const workspace = process.cwd()
   const mode = action === 'plan' ? 'preview' : 'execute'
   if (!['auto','local','model','independent'].includes(semantic)) throw Error('Unknown --semantic mode')
@@ -150,7 +174,7 @@ async function main(host, tsx, action, args) {
   const native = engine === 'native'
   const meta = { engine, engineDecision }
   if (native && mode === 'preview') {
-    const graph = { ...meta, version:3, mode, strategy:engine, limits, usage:{requests:0,reported:0,inputTokens:0,outputTokens:0} }
+    const graph = { ...meta, version:3, mode, strategy:engine, discovery, limits, usage:{requests:0,reported:0,inputTokens:0,outputTokens:0} }
     if (values.graph) writeFileSync(values.graph, JSON.stringify(graph,null,2)+'\n',{flag:'wx',mode:0o600})
     if (values.json) {
       console.log(JSON.stringify({ type:'task_graph', ...graph }))
@@ -171,7 +195,9 @@ async function main(host, tsx, action, args) {
       script: values.mock ? fixture([...files, ...sources]) : undefined,
     })
     const receipt = native && existsSync(tracePath) ? JSON.parse(readFileSync(tracePath, 'utf8')) : undefined
-    if (native && (child.error || child.status !== 0 || receipt?.failure || !receipt?.usage?.reported
+    const incomplete = native && discovery && discovery.groups.some(g =>
+      g.candidates.filter(ref => receipt?.attemptedInputs?.includes(ref)).length !== 1)
+    if (native && (incomplete || child.error || child.status !== 0 || receipt?.failure || !receipt?.usage?.reported
       || receipt.usage.requests !== receipt.usage.reported || receipt.executionMs > limits.timeoutMs)) {
       if (values.json) console.log(JSON.stringify({ type:'task_error', ...meta, ...receipt }))
       throw child.error ?? Error(receipt?.failure ?? 'Native run incomplete or over deadline')
@@ -179,8 +205,8 @@ async function main(host, tsx, action, args) {
     if (child.error) throw child.error
     if (child.status !== 0) {
       if (existsSync(failureTracePath)) {
-        const { strategy, routeReason, estimate, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, budget } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
-        if (values.json) console.log(JSON.stringify({ type: 'task_error', ...meta, strategy, routeReason, estimate, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
+        const { strategy, routeReason, estimate, discoveries, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, budget } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
+        if (values.json) console.log(JSON.stringify({ type: 'task_error', ...meta, strategy, routeReason, estimate, discoveries, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
         console.error(`失败前模型请求 ${budget.usage.requests} 次，已上报 ${budget.usage.reported} 次，输入 ${budget.usage.inputTokens} / 输出 ${budget.usage.outputTokens} tokens`)
       }
       if (child.stdout) {

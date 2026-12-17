@@ -1,5 +1,6 @@
 /** Translate an untrusted model proposal to a bounded, read-only task graph. */
 import type { TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { DISCOVERY, type DiscoveryRecord } from './discovery.ts'
 import { BRANCH, type BranchRecord } from './branches.ts'
 import { CONTRACT, type Inferred, type Validation } from './answer-check.ts'
 import { learn, workload, type Family, type Sample } from './calibration.ts'
@@ -39,6 +40,7 @@ export const PLANNER_CONFIG_SCHEMA = z.strictObject({
   calibration: z.enum(['installed', 'pinned']).optional(),
   contract: CONTRACT.optional(),
   branch: BRANCH.optional(),
+  discovery: DISCOVERY.optional(),
   semantic: z.enum(['local', 'auto', 'model', 'independent']).default('local'),
   inference: z.boolean().default(true),
   sources: SOURCES,
@@ -68,6 +70,7 @@ export interface PlanningRecord {
   strategy: 'direct' | 'dag'
   routeReason: string
   estimate?: Estimate
+  discoveries?: DiscoveryRecord[] | undefined
   branch?: BranchRecord | undefined
   isolatedWorkers?: string[] | undefined
   validation?: Validation
@@ -159,6 +162,11 @@ export function chooseStrategy(config: PlannerConfig, request: string, hostLimit
   const cost = estimate(config, hostLimit, job.family === 'extract', samples && learn(job, samples))
   const dag = (routeReason: string): Decision => ({ strategy: 'dag', routeReason, estimate: { ...cost, choice: 'planner' } })
   const direct = (routeReason: string): Decision => ({ strategy: 'direct', routeReason, estimate: { ...cost, choice: 'direct' } })
+  if (config.discovery) {
+    const batch = config.discovery.dispatch === 'batch'
+    return { strategy:'dag', routeReason: batch ? '首批全部完成后再选择后续工具' : '触发输入就绪后立即选择并派发后续工具',
+      estimate:{ ...cost, choice:batch ? 'batch' : 'ready' } }
+  }
   if (config.strategy === 'dag') return dag('指定生成任务图')
   if (config.strategy === 'direct') return direct('指定一次读取全部输入')
   if (!request.trim() || request.length > 1800) return dag('任务较长或缺少纯文本目标')

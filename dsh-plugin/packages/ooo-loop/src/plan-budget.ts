@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { PlannerConfig } from './planner.ts'
 
-type Stage = 'plan' | 'repair' | 'reason' | 'retry' | 'audit' | 'reference'
+type Stage = 'plan' | 'repair' | 'reason' | 'retry' | 'audit' | 'reference' | 'decide'
 export interface RequestLimit {
   stage: Stage
   maxTokens: number
@@ -53,6 +53,7 @@ export class PlanBudget {
       limits.maxTokens - usage.inputTokens - usage.outputTokens)
     if (left <= pending) throw new Error('token budget exhausted')
     const equalShare = Math.floor(left / (pending + 1))
+    if (stage === 'decide') return { stage, maxTokens: Math.min(equalShare, 192), effort: 'off' }
     if (stage === 'plan' || stage === 'repair' || stage === 'audit' || stage === 'reference') {
       return { stage, maxTokens: Math.min(equalShare, stage === 'audit' || stage === 'reference' ? 768 : 2048), effort: 'off' }
     }

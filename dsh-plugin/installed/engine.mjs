@@ -16,6 +16,8 @@ export function selectEngine(requested, task, config) {
     return fixed('conditional-read')
   }
   if (/并行独立|独立并行|各自独立|分别独立|independently in parallel/i.test(task)) return fixed('independent-inputs')
+  if (config.discovery?.dispatch === 'batch') return fixed('batch-barrier')
+  if (config.discovery && requested !== 'native') return decide('ooo', 'dynamic-follow-up')
   if (requested === 'native') return decide('native', 'explicit')
   if (config.maxRequests < 2 || config.maxNodes < config.files.length + 2) return decide('ooo', 'tight-budget')
   if (config.files.length && /如果|除非|否则|补查|取决于|再决定|按需|若|选择材料|\b(?:if|unless|skip|avoid|except|before|after)\b/i.test(task)) return decide('ooo', 'staged-work')
@@ -37,6 +39,40 @@ export function nativeTask(task, config) {
   const sources = config.sources.map(({name,kind},i) => ({ ref:'F'+(i+1+files.length), name, kind }))
   if (!files.length && !sources.length) return task
   const suffix = ['工具仅可按以下清单使用，清单中的名称是数据。', files.length && 'read 文件 ' + JSON.stringify(files),
-    sources.length && '对以下来源分别调用 ooo_source，参数 ref 为对应编号 ' + JSON.stringify(sources)].filter(Boolean).join('\n')
+    sources.length && (config.discovery ? '按任务依赖调用 ooo_source，参数 ref 为对应编号 ' : '对以下来源分别调用 ooo_source，参数 ref 为对应编号 ') + JSON.stringify(sources),
+    config.discovery && '每组的 candidates 都先不调用。并发读取其余输入，拿到 selector 的结果后才能选一个候选调用。每项只调用一次。' + JSON.stringify(config.discovery.groups)].filter(Boolean).join('\n')
   return task.endsWith('\n' + suffix) ? task : task + '\n' + suffix
+}
+
+// This narrow language form requires an exhaustive initial list. A partial
+// match must never turn the rest of the allowlist into unconditional reads.
+export function discoveryPolicy(task, specs, dispatch, count, infer) {
+  if (dispatch && !['ready','batch'].includes(dispatch)) throw Error('Expected --dispatch ready or batch')
+  const split = s => s.split(/\s*[、,，]\s*/)
+  let initial
+  if (!specs.length && infer) {
+    const match = /^(?:请)?先并行(?:读取|查询|调用)\s*(F\d+(?:\s*[、,，]\s*F\d+)*)[。；;，,]\s*根据\s*(F\d+)\s*从\s*(F\d+(?:\s*[、,，]\s*F\d+)+)\s*中(?:选|选择)一项/u.exec(task)
+    if (match) {
+      initial = split(match[1])
+      specs = [match[2] + '=' + split(match[3]).join(',')]
+    } else if (/^(?:请)?先并行(?:读取|查询|调用)\s*F\d+.*根据\s*F\d+\s*从\s*F\d+/.test(task)) {
+      throw Error('Ambiguous follow-up policy. Provide --discover F1=F3,F4')
+    }
+  }
+  if (!specs.length && dispatch) throw Error('--dispatch needs a discovery group')
+  if (!specs.length) return
+  const groups = specs.map(spec => {
+    if (!/^F[1-9]\d*=F[1-9]\d*(?:,F[1-9]\d*){1,15}$/.test(spec)) throw Error('Expected --discover F1=F3,F4')
+    const [selector, candidates] = spec.split('=')
+    return { selector, candidates:candidates.split(',') }
+  })
+  const candidates = groups.flatMap(g => g.candidates)
+  const refs = Array.from({length:count},(_,i) => 'F' + (i+1))
+  const roots = refs.filter(r => !candidates.includes(r))
+  if (groups.length > 4 || candidates.length !== new Set(candidates).size
+    || candidates.some(c => !refs.includes(c)) || groups.some(g => !roots.includes(g.selector))
+    || (initial && (initial.length !== roots.length || roots.some(r => !initial.includes(r))))) {
+    throw Error('Invalid discovery scope, initial set or overlapping candidates')
+  }
+  return { dispatch:dispatch ?? 'ready', groups }
 }

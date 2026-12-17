@@ -31,6 +31,7 @@ import { z } from 'zod'
 import { runOutOfOrder, TaskGraph, type NodeTrace, type OooNode } from './scheduler.ts'
 import { localHistory, observe, workload } from './calibration.ts'
 import { auditInstruction, needsAudit, needsReference, referenceInputs, referenceInstruction, referenceQuotes, verdict } from './audit.ts'
+import { discoveryPlan, decisionInstruction, resolveDecision } from './discovery.ts'
 import { isolatedWorkers, branchRule, evaluate, type Branch } from './branches.ts'
 import { answerChecker, type Validation } from './answer-check.ts'
 import { PlanBudget, type RequestLimit } from './plan-budget.ts'
@@ -322,7 +323,7 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
   const bounded = { ...runtime, signal }
   const request = (runtime.input ?? []).flatMap(m => m.role === 'user'
     ? m.content.flatMap(b => b.type === 'text' ? [b.text] : []) : []).join('\n')
-  const history = localHistory(config, runtime.provider, runtime.model)
+  const history = config.discovery ? undefined : localHistory(config, runtime.provider, runtime.model)
   const audit = needsAudit(config, request)
   const independent = needsReference(config, request)
   const reviews = Number(audit) + Number(independent)
@@ -340,6 +341,8 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     signal.throwIfAborted()
     const preview = config.mode === 'preview'
     branch = branchRule(config, request)
+    if (branch && config.discovery) throw new Error('branch and discovery are mutually exclusive')
+    const discovery = config.discovery ? discoveryPlan(config, id => inputNode(config, id)) : undefined
     if (branch && config.strategy !== 'dag') {
       decision.estimate.choice = 'conditional'
       decision.strategy = 'dag'
@@ -354,11 +357,12 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     }
     if (audit) validation.audit = 'pending'
     const { choice, split } = decision.estimate
-    const generated = choice === 'conditional' && branch
-      ? { dag: conditionalPlan(config, branch), planningRequests: 0 }
-      : choice !== 'planner'
-        ? { dag: directPlan(config, choice === 'split' ? split?.early : []) as GeneratedPlan, planningRequests: 0 }
-        : await generatePlan(bounded, routing, budget, preview, reviews)
+    const generated = discovery ? { dag: discovery.dag as GeneratedPlan, planningRequests: 0 }
+      : choice === 'conditional' && branch
+        ? { dag: conditionalPlan(config, branch), planningRequests: 0 }
+        : choice !== 'planner'
+          ? { dag: directPlan(config, choice === 'split' ? split?.early : []) as GeneratedPlan, planningRequests: 0 }
+          : await generatePlan(bounded, routing, budget, preview, reviews)
     const { dag, answer, ...meta } = generated
     if (branch) {
       const tools = dag.nodes.filter(n => n.kind === 'tool')
@@ -368,7 +372,7 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     requireInputs(runtime.ctx, dag.nodes)
     const planning: PlanningRecord = {
       startedAt, endedAt: Date.now(), workerEffort: effort, ...decision, ...meta, inferred,
-      branch: branch?.record, outputNode: dag.outputNode, nodes: dag.nodes,
+      discoveries: discovery?.records, branch: branch?.record, outputNode: dag.outputNode, nodes: dag.nodes,
       isolatedWorkers: choice === 'planner' && !branch && !dag.deferredInputs?.length
         ? isolatedWorkers(config, request, dag.nodes, dag.outputNode) : undefined,
       ...dag.fusedTasks ? { fusedTasks: dag.fusedTasks } : {},
@@ -394,7 +398,7 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     }
   } catch (error) {
     if (config.failureTracePath) {
-      const summary = { ...decision, branch: branch?.record, inferred, validation, attemptedInputs,
+      const summary = { ...decision, discoveries: record?.discoveries, branch: branch?.record, inferred, validation, attemptedInputs,
         lengthCheck: record?.lengthCheck,
         elapsedMs: Date.now() - startedAt, budget: budget.snapshot() }
       await writeFile(config.failureTracePath, JSON.stringify(summary), { mode: 0o600 }).catch(() => {})
@@ -443,6 +447,7 @@ async function executeDag(
     && (node.dependsOn.length > 0 || node.operationId !== undefined || (!legacy && node.effect !== 'pure'))
     ? [node.tool] : []))
   // Only the current reasoning slot can issue a spawn. Consume its offer once.
+  const decisions = new Map(planned?.planning.discoveries?.map(r => [r.id,r]))
   const offered = new Map<string, Set<string>>()
   const callsByNode = new Map<string, SpawnedCall>()
   const depth = new Map<string, number>()
@@ -593,6 +598,20 @@ async function executeDag(
   /** Build the spawn hook for one REASON node (static or spawned). */
   const buildSpawn = (parent: DagNodeConfig) =>
     (result: NodeResult): OooNode<NodeResult>[] => {
+      const decision = decisions.get(parent.id)
+      if (decision && planned) {
+        if (result.toolCalls || !result.usage || decision.selected) throw new Error('invalid follow-up response')
+        const selected = resolveDecision(decision, result.text, resultOf(decision.selector).text)
+        if (configById.has(selected) || spawnedConfigs.has(selected) || spawnedConfigs.size >= maxCalls
+          || configById.size + spawnedConfigs.size >= planned.config.maxNodes) throw new Error('follow-up admission failed')
+        const child = { ...inputNode(planned.config, selected), dependsOn:[parent.id] }
+        requireInputs(ctx, [child])
+        signal.throwIfAborted()
+        decision.selected = selected
+        spawnedConfigs.set(selected, child)
+        graph.rerouteDependents(parent.id, selected)
+        return [{ id:selected, name:child.name, kind:'tool', effect:'pure', dependsOn:child.dependsOn }]
+      }
       const calls = result.toolCalls ?? []
       if (calls.length === 0) return revisions.get(parent.id) ?? []
       const nextDepth = (depth.get(parent.id) ?? 0) + 1
@@ -760,13 +779,19 @@ async function executeDag(
     runReason: async (node) => {
       const config = resolveConfig(node.id)
       const terminal = (original.get(node.id) ?? config).id === dag.outputNode
+      const decision = decisions.get(node.id)
       const meter = planned
-        ? { budget: planned.budget, limit: planned.budget.allowance('reason', --pendingReasons + reservedReviews(), reservedReviews()) }
+        ? { budget: planned.budget, limit: planned.budget.allowance(decision ? 'decide' : 'reason', --pendingReasons + reservedReviews(), reservedReviews()) }
         : undefined
       let route = await routeFor(options, meter?.limit)
       const eligible = new Set<string>()
       const editing = node.id === revisionId
-      const deps = (editing && !includeEvidence ? config.dependsOn : ancestorCone(node.id)).map((id): Dependency => {
+      // Batch and ready use identical evidence. A batch barrier constrains
+      // admission only. Intermediate decisions are not source material.
+      const ids = decision ? [decision.selector] : editing && !includeEvidence ? config.dependsOn
+        : ancestorCone(node.id).filter(id => !decisions.has(id))
+      if (decisions.size && terminal && !editing) ids.sort((a,b) => Number(a.slice(1)) - Number(b.slice(1)))
+      const deps = ids.map((id): Dependency => {
         const dep = resolveConfig(id)
         const result = resultOf(id).text
         const call = callsByNode.get(id)
@@ -783,7 +808,7 @@ async function executeDag(
       })
       const allowCalls = (depth.get(node.id) ?? 0) < maxDepth && callsByNode.size < maxCalls
       const tools = planned
-        ? !branch && !planned.planning.isolatedWorkers && !editing && allowCalls && node.spawn && spareRequests >= 2
+        ? !decisions.size && !branch && !planned.planning.isolatedWorkers && !editing && allowCalls && node.spawn && spareRequests >= 2
           && configById.size + spawnedConfigs.size + 2 <= planned.config.maxNodes
           ? [expansionTool(planned.config)] : []
         : allowCalls && eligible.size > 0
@@ -795,7 +820,7 @@ async function executeDag(
         planned.checker.reminder(evidenceFor(node.id), planned.length?.scope === 'whole' ? planned.length.limit : undefined),
       ].filter(Boolean).join('\n') : undefined
       const input = config.useInput ? options.input ?? [] : []
-      const system = planned ? workerInstructions(planned.config, terminal) : undefined
+      const system = decision ? decisionInstruction : planned ? workerInstructions(planned.config, terminal) : undefined
       let result: NodeResult
       try {
         result = await runReasonNode(ctx, config, deps, route, options.sessionId, signal, tools, input, capture, system, meter, reminder)
@@ -804,7 +829,7 @@ async function executeDag(
         // recoverable only for intermediate work. Both require a receipt.
         const blank = error instanceof EmptyAnswer && terminal && !editing
         const cutoff = error instanceof WorkerCutoff && !terminal && pendingReasons > 0
-        if (!(blank || cutoff) || !planned?.config.maxRepairs || retried || spareRequests < 1) throw error
+        if (decision || !(blank || cutoff) || !planned?.config.maxRepairs || retried || spareRequests < 1) throw error
         const limit = planned.budget.allowance('retry', pendingReasons + reservedReviews(), reservedReviews())
         if (limit.maxTokens < 128) throw error
         route = await routeFor(options, limit)

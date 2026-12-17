@@ -9,6 +9,11 @@ export const inject = ['tools', 'llm']
 export function apply(ctx, c) {
   const files = c.files.map(file => resolve(c.workspace, file))
   const refs = c.sources.map((_, i) => 'F' + (files.length + i + 1))
+  const deferred = new Map()
+  const completed = new Set()
+  for (const group of c.discovery?.groups ?? []) {
+    for (const id of group.candidates) deferred.set(id, group)
+  }
   const usage = { requests: 0, reported: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }
   const { maxRequests, maxOutputTokens, maxTokens, timeoutMs, maxNodes } = c
   const limits = { maxRequests, maxOutputTokens, maxTokens, timeoutMs, maxNodes }
@@ -44,16 +49,22 @@ export function apply(ctx, c) {
       if (stat.isFile() && stat.size <= 50 * 1024) return 'F' + (index + 1)
     } catch { return }
   }
+  function permitted(e) {
+    const id = ref(e)
+    const group = deferred.get(id)
+    if (group && (!completed.has(group.selector) || group.candidates.some(r => attemptedInputs.includes(r)))) return
+    return id
+  }
   save()
   ctx.tools.guard(e => {
-    if (ref(e)) return
+    if (permitted(e)) return
     blocked.push(e.name)
     save()
     return 'Only approved inputs through read and ooo_source are available.'
   })
   ctx.on('tools/execute', async (e, next) => {
     admit()
-    const id = ref(e)
+    const id = permitted(e)
     if (!id) reject('unapproved native input')
     attemptedInputs.push(id)
     const startMs = Date.now() - started
@@ -61,6 +72,7 @@ export function apply(ctx, c) {
     try {
       const r = await next()
       if (r.isError) reject('native input failed')
+      completed.add(id)
       return r
     } catch (err) {
       failure ??= 'native input failed'

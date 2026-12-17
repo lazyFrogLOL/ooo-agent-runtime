@@ -23,6 +23,10 @@ OOO_TEST_INSTALLED=1 node --test dsh-plugin/plan.test.mjs
 - `--engine ooo` 后再由 `--strategy` 选择 OOO 内部策略。固定开发宿主和未指定引擎的 `--mock` 使用 OOO。原生路线没有脚本化的执行模拟。
 - `--json` 和 `--graph` 都给出 `engineDecision`。原生路线给出 `attemptedInputs`、`blocked`、`timings`、`usage` 和 `attempts`。原生循环的每次模型轮次和每次工具调用都消耗节点额度。原生会发送宿主系统提示、工作目录等上下文，已有材料可能被重复计入后续请求。请仅在可发送这些信息的目录使用。
 
+## 提前派发
+
+提供 `--discover F1=F3,F4` 或使用约定的任务开头后，自动路由选择 OOO。F1 一旦就绪，模型可在其他工具工作时选择并启动下一项。对照用 `--dispatch batch` 只改变决策等待时机。显式选择原生时，同样执行候选范围与先后顺序限制，但具体调用由宿主决定。详见[动态派发后续工具](../PLANNING.md#动态派发后续工具)。
+
 ## 实现范围
 
 - `launch.mjs` 以独立的 HOME 和 DSH_HOME 创建临时 headless 配置。安装时不传密钥。单次任务禁用自动标题、额外会话日志、插件清单及自动重试，以便核对调用次数。设置只读权限且禁止交互式批准。

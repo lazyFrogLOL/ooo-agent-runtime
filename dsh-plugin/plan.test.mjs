@@ -229,7 +229,7 @@ test('mandatory review with a single request fails before reading files', t => {
   assert.doesNotMatch(out.stdout, /PRIVATE_FIXTURE/)
 })
 
-import { selectEngine, nativeTask } from './installed/engine.mjs'
+import { discoveryPolicy, selectEngine, nativeTask } from './installed/engine.mjs'
 import { apply as nativeObserver } from './installed/native.mjs'
 
 const base = { strategy:'adaptive', files:['memo.json'], sources:[], maxNodes:16, maxRequests:8 }
@@ -319,5 +319,57 @@ test('native observer rejects incomplete streams, wrong models, missing receipts
     const { stream,trace } = nativeFixture(t,extra)
     await assert.rejects(stream(chunks,opts),match)
     assert.match(trace().failure,match)
+  }
+})
+
+test('discovery parsing requires complete coverage and disjoint approved candidates', () => {
+  const task = '先并行读取 F1、F2。根据 F1 从 F3、F4 中选择一项。'
+  const groups = [{selector:'F1',candidates:['F3','F4']}]
+  assert.deepEqual(discoveryPolicy(task,[],undefined,4,true), {dispatch:'ready',groups})
+  assert.deepEqual(discoveryPolicy('', ['F1=F3,F4'],'batch',4,false), {dispatch:'batch',groups})
+  assert.equal(discoveryPolicy(task,[],undefined,4,false),undefined)
+  assert.equal(discoveryPolicy('分析所有输入',[],undefined,4,true),undefined)
+  assert.throws(() => discoveryPolicy(task,[],undefined,5,true))
+  assert.throws(() => discoveryPolicy(task.replace('选择一项','选择部分'),[],undefined,4,true))
+  assert.throws(() => discoveryPolicy('',[],'batch',4,true))
+  for (const rows of [['F1=F3,F3'],['F1=F2,F3','F3=F4,F5'],['F1=F2,F3','F1=F3,F4'],['F1=F2'],['F1=F3,F6']]) {
+    assert.throws(() => discoveryPolicy('',rows,'ready',5,true))
+  }
+  assert.throws(() => selectEngine('native', task, { ...base,discovery:{dispatch:'batch',groups} }))
+  assert.equal(selectEngine('auto',task,{ ...base,discovery:{dispatch:'ready',groups} }).reason,'dynamic-follow-up')
+})
+
+test('native control cannot open a follow-up early or launch both candidates', async t => {
+  const { hooks,trace } = nativeFixture(t, { sources:[{},{}],
+    discovery:{dispatch:'ready',groups:[{selector:'F1',candidates:['F2','F3']}] } })
+  const a = { name:'ooo_source',arguments:{ref:'F2'} }
+  const b = { name:'ooo_source',arguments:{ref:'F3'} }
+  const gate=Promise.withResolvers()
+  const root=hooks['tools/execute']({name:'read',arguments:{file_path:'north.txt'}},()=>gate.promise)
+  assert.match(hooks.guard(a),/approved/)
+  gate.resolve({})
+  await root
+  assert.equal(hooks.guard(b),undefined)
+  await hooks['tools/execute'](b,async () => ({}))
+  assert.match(hooks.guard(a),/approved/)
+  assert.match(hooks.guard(b),/approved/)
+  assert.deepEqual(trace().attemptedInputs,['F1','F3'])
+})
+
+test('offline discovery preview keeps both losing and winning sources unopened', t => {
+  const { cwd,run } = fixture(t)
+  const sources = ['a','b'].map(name=>({name,kind:'github',repo:'example/'+name}))
+  writeFileSync(join(cwd,'inputs.json'),JSON.stringify(sources))
+  const args=['--mock','--json','--file','north.txt','--file','south.txt','--sources','inputs.json']
+  for (const dispatch of ['ready','batch']) {
+    const out=run('plan',...args,'--dispatch',dispatch,'先并行读取 F1、F2。根据 F1 从 F3、F4 中选择一项。')
+    assert.equal(out.status,0,out.stderr)
+    const g=out.stdout.trim().split('\n').map(s=>JSON.parse(s)).find(e=>e.type==='task_graph')
+    assert.equal(g.estimate.choice,dispatch)
+    assert.equal(g.usage.requests,0)
+    assert.deepEqual(g.nodes.map(n=>n.id),['F1','F2','decide-1','answer'])
+    assert.deepEqual(g.nodes[2].dependsOn,dispatch==='ready'?['F1']:['F1','F2'])
+    assert.deepEqual(g.deferredInputs,['F3','F4'])
+    assert.doesNotMatch(out.stdout,/PRIVATE_FIXTURE/)
   }
 })
