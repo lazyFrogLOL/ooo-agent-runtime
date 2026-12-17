@@ -30,7 +30,7 @@ import { runToolNode, toolMode, visibleTools } from './dag-tools.ts'
 import { z } from 'zod'
 import { runOutOfOrder, TaskGraph, type NodeTrace, type OooNode } from './scheduler.ts'
 import { localHistory, observe, workload } from './calibration.ts'
-import { auditInstruction, needsAudit, verdict } from './audit.ts'
+import { auditInstruction, needsAudit, needsReference, referenceInputs, referenceInstruction, referenceQuotes, verdict } from './audit.ts'
 import { isolatedWorkers, branchRule, evaluate, type Branch } from './branches.ts'
 import { answerChecker, type Validation } from './answer-check.ts'
 import { PlanBudget, type RequestLimit } from './plan-budget.ts'
@@ -235,6 +235,7 @@ type PlannedRun = {
   attemptedInputs: string[]
   branch: Branch | undefined
   audit: boolean
+  independent: boolean
   request: string
   checker: ReturnType<typeof answerChecker>
   length: ReturnType<typeof lengthConstraint>
@@ -254,12 +255,12 @@ async function routeFor(runtime: DagRuntime, limit?: RequestLimit) {
 /** Validate or regenerate once. No file reads, partial plan execution or
  * general-purpose tools are admitted during either attempt. */
 async function generatePlan(
-  runtime: DagRuntime, config: PlannerConfig, budget: PlanBudget, preview: boolean,
+  runtime: DagRuntime, config: PlannerConfig, budget: PlanBudget, preview: boolean, reviews: number,
 ) {
   const { ctx, signal } = runtime
   let repairReason: string | undefined
   for (let i = 0; ; i++) {
-    const limit = budget.allowance(i ? 'repair' : 'plan', preview ? 0 : 1)
+    const limit = budget.allowance(i ? 'repair' : 'plan', preview ? 0 : 1 + reviews)
     const route = await routeFor(runtime, limit)
     const capture = preview ? new AssistantStreamAccumulator() : undefined
     const instruction = i
@@ -323,8 +324,10 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     ? m.content.flatMap(b => b.type === 'text' ? [b.text] : []) : []).join('\n')
   const history = localHistory(config, runtime.provider, runtime.model)
   const audit = needsAudit(config, request)
+  const independent = needsReference(config, request)
+  const reviews = Number(audit) + Number(independent)
   // Reserve the required review before considering splits or planning repairs.
-  const routing = audit ? { ...config, maxRequests: (config.maxRequests ?? config.maxNodes + 1) - 1 } : config
+  const routing = audit ? { ...config, maxRequests: (config.maxRequests ?? config.maxNodes + 1) - reviews } : config
   const decision = chooseStrategy(routing, request, runtime.maxParallelTools, history?.samples)
   const effort = workerEffort(decision.estimate.choice === 'planner' ? 'dag' : 'direct', request)
   const budget = new PlanBudget(config, effort)
@@ -345,6 +348,7 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     const checker = answerChecker(config, request, branch)
     inferred = checker.inferred
     validation = checker.validation
+    if (independent && !config.files.length && !config.sources.length) throw new Error('independent review requires source evidence')
     if (!preview && audit && (routing.maxRequests ?? 0) < (decision.estimate.choice === 'planner' ? 2 : 1)) {
       throw new Error('request budget cannot cover mandatory review')
     }
@@ -354,7 +358,7 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
       ? { dag: conditionalPlan(config, branch), planningRequests: 0 }
       : choice !== 'planner'
         ? { dag: directPlan(config, choice === 'split' ? split?.early : []) as GeneratedPlan, planningRequests: 0 }
-        : await generatePlan(bounded, routing, budget, preview)
+        : await generatePlan(bounded, routing, budget, preview, reviews)
     const { dag, answer, ...meta } = generated
     if (branch) {
       const tools = dag.nodes.filter(n => n.kind === 'tool')
@@ -380,10 +384,10 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
       return
     }
     // Reject plans without enough remaining budget before opening any inputs.
-    budget.allowance('reason', dag.nodes.filter(n => n.kind === 'reason').length - 1 + Number(audit), audit)
+    budget.allowance('reason', dag.nodes.filter(n => n.kind === 'reason').length - 1 + reviews, reviews)
     const length = lengthConstraint(request)
     const trace = await executeDag({ ...bounded, dag, maxParallelTools: decision.estimate.parallel },
-      { config, planning, budget, length, checker, branch, audit, request, attemptedInputs })
+      { config, planning, budget, length, checker, branch, audit, independent, request, attemptedInputs })
     if (history && !signal.aborted) {
       const row = observe(workload(config, familyOf(request)), trace)
       if (row) history.append(row)
@@ -449,10 +453,13 @@ async function executeDag(
   // the budget required to run a later branch or publish the final answer.
   let pendingReasons = dag.nodes.filter(node => node.kind === 'reason').length
   let auditDue = !!planned?.audit
+  let referenceDue = !!planned?.independent
+  let reference: ReturnType<typeof referenceQuotes> | undefined
+  const reservedReviews = () => Number(auditDue) + Number(referenceDue)
   let retried = false
   let spareRequests = planned
     ? (planned.config.maxRequests ?? planned.config.maxNodes + 1)
-      - planned.planning.planningRequests - pendingReasons - Number(auditDue)
+      - planned.planning.planningRequests - pendingReasons - reservedReviews()
     : 0
 
   const resolveConfig = (id: string): DagNodeConfig => {
@@ -507,11 +514,29 @@ async function executeDag(
       review.checks.push('audit')
       review.passed = false
       review.audit = 'unavailable'
+      if (referenceDue) {
+        const sources = referenceInputs(evidence)
+        const slot = budget.allowance('reference', pendingReasons + 1)
+        const sourceNode: DagNodeConfig = {
+          kind: 'reason', name: '原文取证', id: parent.id + '-reference', dependsOn: [], arguments: {},
+          prompt: JSON.stringify({ task: planned.request, sources }),
+        }
+        const extracted = await runReasonNode(ctx, sourceNode, [], await routeFor(options, slot),
+          options.sessionId, signal, [], [], undefined, referenceInstruction, { budget, limit: slot })
+        if (!extracted.usage || extracted.toolCalls) throw new Error('invalid reference response or missing usage')
+        try {
+          reference = referenceQuotes(extracted.text, sources)
+        } catch {
+          throw new Error('invalid or ungrounded reference')
+        }
+        review.reference = { sources: Object.keys(sources), count: reference.length }
+        referenceDue = false
+      }
       const limit = budget.allowance('audit', pendingReasons)
       const route = await routeFor(options, limit)
       const reviewNode: DagNodeConfig = {
         kind: 'reason', name: '独立验收', id: parent.id + '-audit', dependsOn: [], arguments: {},
-        prompt: JSON.stringify({ task: planned.request, sources: Object.fromEntries(evidence), draft: result.text }),
+        prompt: JSON.stringify({ task: planned.request, sources: Object.fromEntries(evidence), reference, draft: result.text }),
       }
       const response = await runReasonNode(ctx, reviewNode, [], route, options.sessionId, signal, [], [], undefined,
         auditInstruction, { budget, limit })
@@ -736,7 +761,7 @@ async function executeDag(
       const config = resolveConfig(node.id)
       const terminal = (original.get(node.id) ?? config).id === dag.outputNode
       const meter = planned
-        ? { budget: planned.budget, limit: planned.budget.allowance('reason', --pendingReasons + Number(auditDue), auditDue) }
+        ? { budget: planned.budget, limit: planned.budget.allowance('reason', --pendingReasons + reservedReviews(), reservedReviews()) }
         : undefined
       let route = await routeFor(options, meter?.limit)
       const eligible = new Set<string>()
@@ -780,7 +805,7 @@ async function executeDag(
         const blank = error instanceof EmptyAnswer && terminal && !editing
         const cutoff = error instanceof WorkerCutoff && !terminal && pendingReasons > 0
         if (!(blank || cutoff) || !planned?.config.maxRepairs || retried || spareRequests < 1) throw error
-        const limit = planned.budget.allowance('retry', pendingReasons + Number(auditDue), auditDue)
+        const limit = planned.budget.allowance('retry', pendingReasons + reservedReviews(), reservedReviews())
         if (limit.maxTokens < 128) throw error
         route = await routeFor(options, limit)
         capture = blank ? new AssistantStreamAccumulator() : undefined

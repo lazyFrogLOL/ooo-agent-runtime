@@ -39,7 +39,7 @@ export const PLANNER_CONFIG_SCHEMA = z.strictObject({
   calibration: z.enum(['installed', 'pinned']).optional(),
   contract: CONTRACT.optional(),
   branch: BRANCH.optional(),
-  semantic: z.enum(['local', 'auto', 'model']).default('local'),
+  semantic: z.enum(['local', 'auto', 'model', 'independent']).default('local'),
   inference: z.boolean().default(true),
   sources: SOURCES,
   allowTests: z.boolean().default(false),

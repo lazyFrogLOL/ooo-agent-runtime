@@ -1,6 +1,7 @@
 import type { Branch } from './branches.ts'
 import { branchEvidence, branchFacts, commandContext, metricArrays, metricIssues, metricRows,
   misplaced, RELATIONS, relationIssues, tableFacts } from './semantics.ts'
+import { atPath, bindings, checkFacts, FACTS } from './facts.ts'
 import { parseAnswer } from './parse-json.ts'
 import { Ajv } from 'ajv'
 import { z } from 'zod'
@@ -9,6 +10,7 @@ import type { PlannerConfig } from './planner.ts'
 
 const required = z.string().trim().min(1).max(800)
 export const CONTRACT = z.strictObject({
+  facts: FACTS.optional(),
   relations: RELATIONS.optional(),
   schema: z.record(z.string(), z.json()).optional(),
   requiredText: z.array(required).max(64).optional(),
@@ -38,6 +40,8 @@ export interface Validation {
   checks: string[]
   attempts: { node: string; issues: string[] }[]
   passed: boolean
+  facts?: ReturnType<typeof checkFacts>
+  reference?: { sources: string[]; count: number }
   audit?: 'pending' | 'passed' | 'rejected' | 'unavailable'
 }
 type Evidence = ReadonlyMap<string, string>
@@ -82,7 +86,11 @@ export function answerChecker(config: PlannerConfig, request: string, branch?: B
   const goal = !spec && config.inference ? inferGoal(request) : undefined
   const automatic = !/(?:不要|禁止|无需|不能)(?:输出|返回)\s*JSON|(?:do not|never) (?:return|output)/i.test(request)
     && /(?:输出|返回)\s*(?:一个)?(?:合法的?|纯)?\s*JSON\s*对象|\b(?:return|output) (?:only )?(?:a |one )?(?:valid )?json object\b/i.test(request)
-  const schema = spec?.schema ?? goal?.schema ?? (!goal && automatic ? { type: 'object' } : spec?.fields || spec?.relations ? {} : undefined)
+  const rules = spec?.facts ?? (goal ? bindings(request) : [])
+  if (rules.some(r => Number(r.source.slice(1)) > config.files.length + config.sources.length)) {
+    throw new Error('fact refers to an unapproved input')
+  }
+  const schema = spec?.schema ?? goal?.schema ?? (!goal && automatic ? { type: 'object' } : spec?.fields || spec?.relations || rules.length ? {} : undefined)
   const validate = schema && compile(schema)
   const citations = spec?.citations ?? []
   if (citations.some(c => Number(c.source.slice(1)) > config.files.length + config.sources.length)) {
@@ -133,6 +141,7 @@ export function answerChecker(config: PlannerConfig, request: string, branch?: B
     const supported = quotes.filter(c => evidence.get(c.source)?.includes(c.quote))
     return [
       schema && '交付一个符合此 JSON Schema 的纯 JSON 值，不能带代码围栏或重复键。' + JSON.stringify(schema),
+      rules.length && '从对应原始证据提取这些字段，保留类型。' + JSON.stringify(rules),
       branch && (selected ? '已核实条件成立，依据分支 ' + selected + ' 回答。' : '已核实未触发条件，不要猜测后续材料。'),
       branch?.rule.kind === 'spawn-duration' && '仅检查 spawned 边箭头右侧的 tool，区分总时长差与工具重叠时长。',
       context && '分别写清两个运行位置。根目录执行 ' + JSON.stringify(context.local)
@@ -176,6 +185,18 @@ export function answerChecker(config: PlannerConfig, request: string, branch?: B
         issues.push('json:invalid')
       }
     }
+    if (rules.length) {
+      checks.add('fact')
+      validation.facts = checkFacts(rules, evidence, parsed)
+      for (const { path, source, status } of validation.facts) {
+        if (status === 'matched') continue
+        issues.push((status === 'unavailable' ? 'evidence:' : 'fact:') + source + ':' + path)
+        const rule = rules.find(r => r.path === path)
+        hints.push(rule?.kind === 'calculation'
+          ? '从 ' + source + ' 按输入顺序重新计算 ' + path + '，操作和输入为 ' + JSON.stringify([rule.op, rule.inputs])
+          : '从 ' + source + ' 原始结果重新提取 ' + path + '，核对类型与值。')
+      }
+    }
     if (spec?.relations?.length) {
       checks.add('relation')
       const invalid = relationIssues(parsed, spec.relations)
@@ -203,12 +224,7 @@ export function answerChecker(config: PlannerConfig, request: string, branch?: B
     if (spec?.fields && parsed !== undefined) {
       checks.add('field')
       for (const [pointer, expected] of Object.entries(spec.fields)) {
-        let actual: unknown = parsed
-        for (const part of pointer.slice(1).split('/')) {
-          const key = part.replaceAll('~1', '/').replaceAll('~0', '~')
-          actual = actual && typeof actual === 'object' && Object.hasOwn(actual, key)
-            ? (actual as Record<string, unknown>)[key] : undefined
-        }
+        const actual = atPath(parsed, pointer)
         if (actual === expected) continue
         issues.push('field:' + pointer)
         // Narrow a formatting error without disclosing the held-out value.

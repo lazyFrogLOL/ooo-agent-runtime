@@ -13,6 +13,7 @@ export function apply(ctx, settings) {
   if (!settings?.planner) return
   const config = PLANNER_CONFIG_SCHEMA.parse(settings.planner)
   if (config.sources.length) registerSources(ctx, config)
+  if (settings.toolsOnly) return
   const provider = settings.script ? 'ooo-fixture' : 'deepseek-official'
   if (settings.script) {
     const mock = new MockAdapter({ script: settings.script, thinkMs: 1 })

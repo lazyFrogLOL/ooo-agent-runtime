@@ -49,7 +49,8 @@ describe('branch admission and delivery', () => {
     expect(f.adapter.requests).toHaveLength(2)
     expect(f.adapter.requests.every(r => !r.tools)).toBe(true)
     expect(JSON.stringify(f.adapter.requests)).not.toContain('PRIVATE')
-    expect(JSON.stringify(f.agent.session.deriveMessages())).not.toContain('81')
+    const delivered = f.agent.session.deriveMessages().filter(m => m.role === 'assistant').map(m => m.content)
+    expect(delivered).toEqual([[{ type:'text',text:correct }]])
   })
   it('preview uses neither the model nor any file, even with an explicit direct route', async () => {
     const f = await fixture([], select, material, { strategy: 'direct', mode: 'preview' })
@@ -308,5 +309,74 @@ describe('independent file reductions', () => {
     const f = await fixture([proposal(['F1']),call],ask,files)
     expect(f.errors[0]).toContain('expansion is unavailable')
     expect(f.agent.session.deriveMessages()).toHaveLength(1)
+  })
+})
+
+describe('blind evidence review', () => {
+  const ref = textResponse('[{"source":"F1","quote":"current rules"}]')
+  const data = { 'doc.md':'current rules' }
+  const opts = { strategy:'direct',semantic:'independent',maxRequests:5 } as const
+  it('anchors a reference without a draft, keeps it private and reuses it for a second review', async () => {
+    const f = await fixture([textResponse('DRAFT_WRONG'), ref, reject('current'), textResponse('fixed'), approve],
+      'summarize', data, opts)
+    expect(f.errors).toEqual([])
+    const trace = await f.trace()
+    expect(trace.planning?.validation).toMatchObject({ audit:'passed', reference:{ count:1,sources:['F1'] } })
+    expect(trace.budget?.attempts.map(a => a.stage)).toEqual(['reason','reference','audit','reason','audit'])
+    expect(f.adapter.requests.every(r => !r.tools)).toBe(true)
+    const request = JSON.stringify(f.adapter.requests[1])
+    expect(request).toContain('current rules')
+    expect(request).not.toContain('DRAFT_WRONG')
+    expect(JSON.stringify(f.adapter.requests[2])).toContain('DRAFT_WRONG')
+    expect(JSON.stringify(f.adapter.requests[4])).toContain('reference')
+    expect(JSON.stringify([trace.planning, trace.budget, trace.graph])).not.toContain('current rules')
+    expect(Object.keys(trace.results ?? {})).toEqual(expect.arrayContaining(['F1','answer']))
+    expect(Object.keys(trace.results ?? {}).some(k => k.endsWith('-reference'))).toBe(false)
+    expect(JSON.stringify(f.agent.session.deriveMessages())).not.toContain('DRAFT_WRONG')
+  })
+  it('recognizes an explicit natural request and reserves both checks', async () => {
+    const f = await fixture([textResponse('ok'),ref,approve], '阅读文件，独立事实验证', data,
+      { semantic:'auto',maxRequests:3 })
+    expect(f.errors).toEqual([])
+    expect((await f.trace()).budget?.attempts.map(a => a.stage)).toEqual(['reason','reference','audit'])
+  })
+  it('runs neither tools nor models when evidence or review slots are unavailable', async () => {
+    for (const rows of [data,{}]) {
+      const f = await fixture([], 'review', rows, { ...opts,maxRequests:2 })
+      expect(f.errors[0]).toMatch(/evidence|review/)
+      expect(f.adapter.requests).toHaveLength(0)
+      expect(f.reads).toHaveLength(0)
+    }
+  })
+  it('a preview does not extract any reference', async () => {
+    const f = await fixture([], 'review', data, { ...opts,mode:'preview' })
+    expect(f.errors).toEqual([])
+    expect(f.reads).toHaveLength(0)
+    expect(f.adapter.requests).toHaveLength(0)
+    expect((await f.trace()).planning?.validation?.audit).toBe('pending')
+  })
+  it.each(['[]','bad','[{"source":"F1","quote":"fiction"}]','[{"source":"F2","quote":"current rules"}]'])(
+    'rejects a malformed or ungrounded reference %s', async (text) => {
+      const f = await fixture([textResponse('draft'),textResponse(text)],'review',data,opts)
+      expect(f.errors[0]).toContain('ungrounded reference')
+      expect(f.agent.session.deriveMessages()).toHaveLength(1)
+    })
+  it('requires every source including a second input, even on a plausible result', async () => {
+    const f = await fixture([textResponse('ok'),ref], 'review', { ...data,'b.txt':'other evidence' }, opts)
+    expect(f.errors[0]).toContain('ungrounded reference')
+    expect(f.adapter.requests).toHaveLength(2)
+  })
+  it('fails closed on clipped text', async () => {
+    const f = await fixture([textResponse('ok')], 'review', { 'a':'facts\n[...truncated...]\nend' }, opts)
+    expect(f.errors[0]).toContain('incomplete reference evidence')
+  })
+  it('checks a type-correct wrong value and re-extracts from the original source after editing', async () => {
+    const f = await fixture([textResponse('{"total":12}'),textResponse('{"total":13}')],
+      '使用全部文件，输出 JSON 对象。映射 total=F1#/price。', { 'a.json':'{"price":13}' })
+    expect(f.errors).toEqual([])
+    const v = (await f.trace()).planning?.validation
+    expect(v?.attempts[0]?.issues).toEqual(['fact:F1:/total'])
+    expect(v?.facts).toEqual([{ source:'F1',path:'/total',status:'matched' }])
+    expect(v?.passed).toBe(true)
   })
 })

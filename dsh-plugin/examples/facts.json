@@ -1,0 +1,9 @@
+{
+  "schema": {
+    "type": "object",
+    "properties": { "amount": { "type": "integer" } },
+    "required": ["amount"],
+    "additionalProperties": false
+  },
+  "facts": [{ "kind": "json", "source": "F1", "pointer": "/amount", "path": "/amount" }]
+}

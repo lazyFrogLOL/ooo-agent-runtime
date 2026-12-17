@@ -12,7 +12,7 @@ import type { Source } from './source-config.ts'
  * accidental access. It cannot make adversarial tests safe to run. */
 export async function runTests(source: Extract<Source, { kind: 'test' }>, workspace: string, signal: AbortSignal) {
   const permissions: string[] = []
-  for (const entry of [source.file, ...source.modules]) {
+  for (const entry of [source.file, ...source.modules, ...(source.dataFiles ?? [])]) {
     const file = resolve(workspace, entry)
     if (await realpath(file) !== file || !(await stat(file)).isFile()) throw new Error('invalid test file')
     permissions.push('--allow-fs-read=' + file)

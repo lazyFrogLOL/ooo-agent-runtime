@@ -1,7 +1,7 @@
 // Offline CLI checks use the real Harness loader, filesystem and scheduler.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -141,9 +141,11 @@ test('trusted Node test requires opt-in, participates in scheduling and runs wit
     "  assert.equal(process.env.DEEPSEEK_API_KEY, undefined)",
     "  assert.equal(process.permission.has('fs.write'), false)",
     "  assert.equal(process.permission.has('child'), false)",
+    "  assert.equal(process.permission.has('fs.read', 'north.txt'), true)",
+    "  assert.equal(process.permission.has('fs.read', 'south.txt'), false)",
     "})",
   ].join('\n'))
-  writeFileSync(join(cwd,'sources.json'), JSON.stringify([{ kind:'test', name:'suite', file:'case.test.mjs', expectedMs:9000 }]))
+  writeFileSync(join(cwd,'sources.json'), JSON.stringify([{ kind:'test', name:'suite', file:'case.test.mjs', dataFiles:['north.txt'], expectedMs:9000 }]))
   const args = ['auto','--mock','--json','--file','north.txt','--strategy','adaptive','--sources','sources.json','核算全部输入']
   const refused = run(...args)
   assert.equal(refused.status,1)
@@ -225,4 +227,97 @@ test('mandatory review with a single request fails before reading files', t => {
   assert.equal(graph.usage.requests, 0)
   assert.deepEqual(graph.attemptedInputs, [])
   assert.doesNotMatch(out.stdout, /PRIVATE_FIXTURE/)
+})
+
+import { selectEngine, nativeTask } from './installed/engine.mjs'
+import { apply as nativeObserver } from './installed/native.mjs'
+
+const base = { strategy:'adaptive', files:['memo.json'], sources:[], maxNodes:16, maxRequests:8 }
+test('routing separates output requirements from input names and does not reinterpret explicit policies', () => {
+  for (const task of ['根据 memo.json 起草交接说明', '润色给定材料', 'Rewrite memo.json in plain English']) {
+    assert.equal(selectEngine('auto',task,base).engine,'native')
+  }
+  for (const task of ['根据 memo.json 输出 JSON', '若命中再补查', '核算所有记录', '独立事实验证', '列出命令']) {
+    assert.equal(selectEngine('auto',task,base).engine,'ooo')
+  }
+  for (const extra of [{ branch:{} },{ contract:{} },{ contract:null },{ semantic:'independent' },
+    { semantic:'model' },{ costs:{} },{ strategy:'direct' }]) {
+    assert.throws(() => selectEngine('native','写一段话',{ ...base,...extra }),/cannot enforce/)
+  }
+  assert.equal(selectEngine('auto','讨论材料',{ ...base,maxRequests:1 }).reason,'tight-budget')
+  assert.equal(selectEngine('auto','讨论材料',{ ...base,sources:[{}] }).engine,'ooo')
+  for (const task of ['先只读 a，再选文件','禁止读取 b','Read doc first.','各自独立分析再合并','独立事实核查']) {
+    assert.throws(() => selectEngine('native',task,base),/cannot enforce/)
+  }
+  assert.throws(() => selectEngine('typo','test',base),/Expected --engine/)
+  const config = { ...base,sources:[{kind:'web',name:'docs',url:'SECRET'}] }
+  const task = nativeTask('test',config)
+  assert.match(task,/F1.*memo\.json/)
+  assert.match(task,/F2.*docs/)
+  assert.doesNotMatch(task,/SECRET/)
+  assert.equal(nativeTask(task,config),task)
+})
+
+test('native preview is local and explicit policies cannot silently fall back', t => {
+  const { run, file } = fixture(t)
+  const args = ['plan','--engine','auto','--mock','--file','north.txt','--graph',file,'--json','起草说明']
+  const out = run(...args)
+  if (process.env.OOO_TEST_INSTALLED !== '1') {
+    assert.equal(out.status,1)
+    assert.match(out.stderr,/requires the installed Harness/)
+    return
+  }
+  assert.equal(out.status,0,out.stderr)
+  const g = JSON.parse(readFileSync(file,'utf8'))
+  assert.equal(g.engine,'native')
+  assert.equal(g.usage.requests,0)
+  assert.equal(g.nodes,undefined)
+  assert.doesNotMatch(out.stdout,/PRIVATE_FIXTURE/)
+  assert.equal(run('auto','--mock','--engine','auto','润色').status,1)
+  assert.equal(run('plan','--engine','native','--semantic','independent','复核').status,1)
+})
+
+function nativeFixture(t, extra={}) {
+  const { cwd, file } = fixture(t)
+  const hooks = {}
+  const ctx = { tools:{ guard(fn) { hooks.guard=fn } }, on(name,fn) { hooks[name]=fn } }
+  nativeObserver(ctx,{ ...base, workspace:realpathSync(cwd), tracePath:file, files:['north.txt'],sources:[{ name:'web' }],
+    timeoutMs:10000,maxTokens:50,maxOutputTokens:15,model:'test',...extra })
+  const stream = async (chunks,opts={}) => {
+    const options = await hooks['agent/request']({},async () => ({ provider:'deepseek-official',model:'test',...opts }))
+    for await (const chunk of hooks['llm/stream'](options,async function* () { yield* chunks })) assert.ok(chunk)
+  }
+  return { hooks,stream,trace:() => JSON.parse(readFileSync(file,'utf8')) }
+}
+const usageEvent={type:'usage',usage:{ inputTokens:4,cacheReadTokens:3,cacheWriteTokens:1,outputTokens:5 }}
+const stopEvent={type:'finish',reason:{kind:'stop'}}
+test('native guard confines reads and source references, exports no bodies and charges cached tokens', async t => {
+  const { hooks,stream,trace } = nativeFixture(t,{ maxRequests:2 })
+  for (const e of [{name:'bash'},{name:'read',arguments:{file_path:'south.txt'}},
+    {name:'read',host:'remote',arguments:{file_path:'north.txt'}},{name:'ooo_source',arguments:{ref:'F1'}}]) {
+    assert.match(hooks.guard(e),/approved/)
+  }
+  for (const e of [{name:'read',arguments:{file_path:'north.txt'}},{name:'ooo_source',arguments:{ref:'F2'}}]) {
+    assert.equal(hooks.guard(e),undefined)
+    await hooks['tools/execute'](e,async () => ({ content:'PRIVATE_FIXTURE' }))
+  }
+  await stream([usageEvent,stopEvent])
+  await stream([usageEvent,stopEvent])
+  assert.deepEqual(trace().attemptedInputs,['F1','F2'])
+  assert.equal(trace().blocked.length,4)
+  assert.equal(trace().usage.inputTokens,16)
+  assert.deepEqual(trace().attempts.map(a => a.maxTokens),[15,10])
+  assert.doesNotMatch(JSON.stringify(trace()),/PRIVATE_FIXTURE/)
+  await assert.rejects(stream([]),/request limit/)
+})
+test('native observer rejects incomplete streams, wrong models, missing receipts and exhausted limits', async t => {
+  for (const [chunks,extra,opts,match] of [
+    [[stopEvent],{},{},/missing usage/], [[usageEvent],{},{},/missing finish/],
+    [[usageEvent,usageEvent],{},{},/duplicate/], [[],{},{model:'other'},/unexpected/],
+    [[usageEvent,stopEvent],{maxTokens:11},{},/token limit/], [[usageEvent,stopEvent],{maxOutputTokens:4},{},/token limit/],
+  ]) {
+    const { stream,trace } = nativeFixture(t,extra)
+    await assert.rejects(stream(chunks,opts),match)
+    assert.match(trace().failure,match)
+  }
 })

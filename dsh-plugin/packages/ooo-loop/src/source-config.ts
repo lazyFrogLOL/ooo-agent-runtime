@@ -23,6 +23,7 @@ const source = z.discriminatedUnion('kind', [
     tool: z.string().regex(/^[\w.-]{1,120}$/), arguments: z.record(z.string(), z.json()) }),
   z.strictObject({ ...common, kind: z.literal('test'), file: path.refine(s => /\.test\.[cm]?js$/.test(s)),
     // Optional local module dependencies for the test process, never directories.
+    dataFiles: z.array(path.refine(s => /\.(csv|tsv|json|jsonl|txt)$/.test(s))).max(8).optional(),
     modules: z.array(path.refine(s => /\.[cm]?[jt]s$/.test(s))).max(16).default([]) }),
 ])
 export const SOURCES = z.array(source).max(16)

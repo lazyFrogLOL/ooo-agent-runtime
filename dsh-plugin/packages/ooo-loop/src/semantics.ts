@@ -1,38 +1,26 @@
 import { z } from 'zod'
+import { atPath, calculate, operation } from './facts.ts'
 import { bodyOf, evaluate, type Branch, type Decision } from './branches.ts'
 
 type Evidence = ReadonlyMap<string, string>
 type Fact = { field: string; value: unknown; reason: string }
-type Fields = Record<string, unknown>
 
 const path = z.string().max(256).regex(/^(?:\/(?:[^~/]|~[01])*)+$/)
 export const RELATIONS = z.array(z.strictObject({
-  op: z.enum(['sum', 'difference', 'product', 'ratio']),
+  op: operation,
   inputs: z.array(path).min(2).max(32), output: path, tolerance: z.number().nonnegative().default(0),
 }).refine(r => r.inputs.every(p => p !== r.output)
   && (r.op === 'sum' || r.op === 'product' || r.inputs.length === 2), 'invalid relation')).max(32)
 
 function numberAt(answer: unknown, pointer: string) {
-  let current = answer
-  for (const part of pointer.slice(1).split('/')) {
-    const key = part.replaceAll('~1', '/').replaceAll('~0', '~')
-    if (!current || typeof current !== 'object' || !Object.hasOwn(current, key)) return NaN
-    current = (current as Fields)[key]
-  }
+  const current = atPath(answer, pointer)
   return typeof current === 'number' && Number.isFinite(current) ? current : NaN
 }
 
 export function relationIssues(answer: unknown, rules: z.infer<typeof RELATIONS>) {
   return rules.flatMap((rule, i) => {
     const values = rule.inputs.map(p => numberAt(answer, p))
-    const expected = values.reduce((a, b) => {
-      switch (rule.op) {
-        case 'sum': return a + b
-        case 'product': return a * b
-        case 'difference': return a - b
-        case 'ratio': return a / b
-      }
-    })
+    const expected = values.reduce((a, b) => calculate(rule.op, a, b))
     const actual = numberAt(answer, rule.output)
     const rounding = 4 * Number.EPSILON * Math.max(Math.abs(expected), Math.abs(actual))
     const equal = Number.isFinite(expected) && Number.isFinite(actual)

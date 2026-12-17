@@ -17,7 +17,7 @@ OOO 在 DeepSeek Harness 上实现了按依赖调度的 Agent 运行时。等待
 
 ### 使用已安装的 DeepSeek Harness
 
-在 macOS 桌面版 `0.3.0-rc.2` 或 `0.3.0-rc.3` 附带的 CLI 上试用。保留原生 Agent Loop，由临时 headless 配置将本次请求交给 OOO。支持单次任务，每次离线安装到新的临时目录，退出时清理会话和原始轨迹。不会在桌面聊天窗口添加按钮。
+在 macOS 桌面版 `0.3.0-rc.2` 或 `0.3.0-rc.3` 附带的 CLI 上试用。每次创建隔离的 headless 配置，默认由本地规则选择原生 Agent Loop 或 OOO。仅在需要时离线安装来源适配器或规划器，退出时清理会话和原始轨迹。不会在桌面聊天窗口添加按钮。
 
 ```bash
 ./ooo harness auto --mock --file README.md --file LICENSE "按需补查"
@@ -26,6 +26,14 @@ OOO_TEST_INSTALLED=1 node --test dsh-plugin/plan.test.mjs
 ```
 
 默认用 `./ooo setup` 已备好的构建依赖打包。指定 `OOO_HARNESS_TGZ` 指向受信任的本地插件包可跳过构建，`OOO_DSH_BIN` 可指定宿主 CLI 路径。去掉 `--mock` 会使用环境变量 `DEEPSEEK_API_KEY`，可能产生费用。参数和用量口径沿用下方 `plan`、`auto`。详见[本机试用说明](dsh-plugin/installed/README.md)。
+
+真实运行的 `--engine auto` 将普通问答、开放式写作优先交给原生循环。结构化提取、外部工具、显式验收与条件任务使用 OOO。在 `--json` 输出的 `engineDecision` 中查看原因。可用 `--engine ooo` 强制进入 OOO，或在没有强制策略时用 `--engine native`。原生路线也会限制模型预算与工具权限。固定开发宿主和默认模拟运行沿用 OOO。
+
+```bash
+./ooo harness plan --mock --engine auto "写一段发布说明"
+./ooo harness plan --mock --engine auto --file dsh-plugin/examples/order.json \
+  "根据所给文件输出 JSON 对象。对应关系 amount=F1#/amount。"
+```
 
 ### 成本调度和交付验收
 
@@ -64,7 +72,7 @@ OOO_TEST_INSTALLED=1 node --test dsh-plugin/plan.test.mjs
 - `--strategy adaptive` 是真实运行默认值。对少量且明确要求全部使用的输入，按工具等待、模型推理、额外请求及合并开销估算提前分析是否划算。可用 `--costs` 固定参数。部分明确条件由本地判断，未识别的条件、范围不明或分阶段任务可由模型生成 DAG。所有授权输入均应允许发送。
 - `--strategy direct` 在没有条件规则时读完全部授权输入并汇总，预览不调用模型。`--strategy dag` 强制模型规划。明确的交付契约在两种模式都生效。
 - `--max-repairs 1` 默认允许计划和答案各修复一次，共用总预算。无效 JSON、依赖缺失、字段错位或环可请求重新规划。越权工具、未批准的输入和权限字段直接拒绝。设为 0 同时关闭两类修复和中间推理截断或空白回答的单次重试。
-- `--branch` 可指定互斥文件或阈值，`--contract` 支持字段间的算术关系。默认对可识别的材料做本地重算。要求模型额外复核时用 `--semantic model`，会产生额外用量，复核未通过则不交付。详见[条件分支与语义验收](dsh-plugin/PLANNING.md#条件分支与语义验收)。
+- `--branch` 可指定互斥文件或阈值，`--contract` 支持字段间的算术关系。默认对可识别的材料做本地重算。用 `facts` 从原始输入独立提取答案字段。用 `--semantic independent` 让同一模型另开无草稿的取证请求，再校验引文并复核答案。模型复核会产生额外用量，失败时不交付。详见[条件分支与语义验收](dsh-plugin/PLANNING.md#条件分支与语义验收)。
 - `--max-nodes` 默认 16，计入读取、推理、新增核查与续跑。`--max-requests` 默认是节点上限加一，覆盖初次规划、修复及全部执行调用。默认最多追加 4 项核查，每条链允许续跑两层。
 
 | 预算参数 | 默认值 | 约束 |

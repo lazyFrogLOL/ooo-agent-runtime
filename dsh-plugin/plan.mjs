@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, statSync, existsSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
+import { selectEngine } from './installed/engine.mjs'
 import { checkedFiles, launchGraph } from './cli-common.mjs'
 
 // A repeatable offline transport fixture. This plan deliberately leaves the
@@ -45,6 +46,7 @@ function report(trace, mode, mock) {
 }
 
 function format(graph) {
+  if (graph.engine === 'native') return 'native  ' + graph.engineDecision.reason
   const all = graph.finalNodes ?? graph.nodes
   const ordered = new Map()
   while (ordered.size < all.length) {
@@ -74,7 +76,7 @@ function format(graph) {
 async function main(host, tsx, action, args) {
   const installed = host === '--installed'
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
-    branch: { type: 'string' }, semantic: { type: 'string' },
+    engine: { type: 'string' }, branch: { type: 'string' }, semantic: { type: 'string' },
     'no-calibration': { type: 'boolean' }, 'no-inference': { type: 'boolean' },
     sources: { type: 'string' }, costs: { type: 'string' }, contract: { type: 'string' }, schema: { type: 'string' },
     'allow-tests': { type: 'boolean' }, 'allow-proxy-dns': { type: 'boolean' },
@@ -88,10 +90,11 @@ async function main(host, tsx, action, args) {
   if (values.help) {
     console.log(`Usage: ./ooo ${installed ? 'harness ' : ''}${action} [--file FILE]... [--model ID] [--max-nodes N] [--max-requests N] [--graph NEW.json] [--json] [--mock] "task"`)
     if (installed) console.log('Runs the installed Harness CLI in a temporary profile. No session resume.')
+    if (installed) console.log('--engine auto|native|ooo. Auto uses the stock loop for open tasks and OOO for policies, structured results or approved external tools.')
     console.log('--sources inputs.json adds approved public HTTPS, GitHub, read-only MCP and Node tests (requires --allow-tests).')
     console.log('--allow-proxy-dns additionally trusts 198.18.0.0/15 from a local DNS proxy. Never use on untrusted networks.')
     console.log('--branch file.json enforces an exclusive local branch. The selector is the only initial input.')
-    console.log('--semantic auto|local|model. Auto adds a model audit for explicitly requested independent review. Local never does.')
+    console.log('--semantic auto|local|model|independent. Independent extracts source facts blind to the draft before auditing. Auto adds a model audit for explicitly requested independent review. Local never does.')
     console.log('Use --no-inference to disable additional local answer rules. Explicit --schema or --contract takes precedence.')
     console.log('Uses local latency history under .ooo. --no-calibration or --costs disables reading and learning.')
     console.log('--costs profile.json sets latency estimates. --contract checks.json or --schema draft07.json validates final output.')
@@ -106,7 +109,7 @@ async function main(host, tsx, action, args) {
   if (values.model !== undefined && !/^[a-z0-9][a-z0-9._:/-]*$/i.test(values.model)) throw Error('Invalid model ID')
   const task = positionals.join(' ').trim()
   if (!task || task === '-') throw Error(`Provide the task as text. See ./ooo ${action} --help`)
-  const strategy = values.strategy ?? (values.mock ? 'dag' : 'adaptive')
+  const strategy = values.strategy ?? (values.mock && !values.engine ? 'dag' : 'adaptive')
   if (!['direct', 'dag', 'adaptive'].includes(strategy)) throw Error('Expected --strategy adaptive, direct or dag')
   function limit(key, fallback, max, min = 1) {
     const n = values[key] === undefined ? fallback : Number(values[key])
@@ -139,6 +142,23 @@ async function main(host, tsx, action, args) {
   const extensions = { branch, semantic, contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
   const workspace = process.cwd()
   const mode = action === 'plan' ? 'preview' : 'execute'
+  if (!['auto','local','model','independent'].includes(semantic)) throw Error('Unknown --semantic mode')
+  const requested = values.engine ?? (installed && !values.mock ? 'auto' : 'ooo')
+  if (!installed && requested !== 'ooo') throw Error('--engine auto/native requires the installed Harness')
+  const engineDecision = selectEngine(requested, task, { ...extensions, ...limits, files, strategy })
+  const { engine } = engineDecision
+  const native = engine === 'native'
+  const meta = { engine, engineDecision }
+  if (native && mode === 'preview') {
+    const graph = { ...meta, version:3, mode, strategy:engine, limits, usage:{requests:0,reported:0,inputTokens:0,outputTokens:0} }
+    if (values.graph) writeFileSync(values.graph, JSON.stringify(graph,null,2)+'\n',{flag:'wx',mode:0o600})
+    if (values.json) {
+      console.log(JSON.stringify({ type:'task_graph', ...graph }))
+      console.log(JSON.stringify({ type:'final', text:format(graph) }))
+    } else console.log(format(graph))
+    return
+  }
+  if (native && values.mock) throw Error('Use plan for native preview. Mock execution requires --engine ooo')
   const dir = mkdtempSync(join(tmpdir(), 'ooo-plan-'))
   try {
     const tracePath = join(dir, 'trace.json')
@@ -147,14 +167,20 @@ async function main(host, tsx, action, args) {
     const launch = installed ? (await import('./installed/launch.mjs')).launchInstalled : launchGraph
     const child = await launch({
       host, tsx, dir, task, model: values.model, json: true, capture: true,
-      settings: { agents: [], planner: { mode, files, inputBytes, strategy, ...limits, ...extensions, tracePath, failureTracePath, workspace } },
+      settings: { engine, agents: [], planner: { mode, files, inputBytes, strategy, ...limits, ...extensions, tracePath, failureTracePath, workspace } },
       script: values.mock ? fixture([...files, ...sources]) : undefined,
     })
+    const receipt = native && existsSync(tracePath) ? JSON.parse(readFileSync(tracePath, 'utf8')) : undefined
+    if (native && (child.error || child.status !== 0 || receipt?.failure || !receipt?.usage?.reported
+      || receipt.usage.requests !== receipt.usage.reported || receipt.executionMs > limits.timeoutMs)) {
+      if (values.json) console.log(JSON.stringify({ type:'task_error', ...meta, ...receipt }))
+      throw child.error ?? Error(receipt?.failure ?? 'Native run incomplete or over deadline')
+    }
     if (child.error) throw child.error
     if (child.status !== 0) {
       if (existsSync(failureTracePath)) {
         const { strategy, routeReason, estimate, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, budget } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
-        if (values.json) console.log(JSON.stringify({ type: 'task_error', strategy, routeReason, estimate, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
+        if (values.json) console.log(JSON.stringify({ type: 'task_error', ...meta, strategy, routeReason, estimate, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
         console.error(`失败前模型请求 ${budget.usage.requests} 次，已上报 ${budget.usage.reported} 次，输入 ${budget.usage.inputTokens} / 输出 ${budget.usage.outputTokens} tokens`)
       }
       if (child.stdout) {
@@ -169,11 +195,12 @@ async function main(host, tsx, action, args) {
     const events = child.stdout.trim().split('\n').map(line => JSON.parse(line))
     const last = events.at(-1)
     if (last?.type !== 'final' || !last.text?.trim()) throw Error('Missing final answer')
-    const graph = report(JSON.parse(readFileSync(tracePath, 'utf8')), mode, !!values.mock)
+    const graph = native ? { ...meta, version:3, mode, strategy:engine, ...receipt }
+      : { ...meta, ...report(JSON.parse(readFileSync(tracePath, 'utf8')), mode, !!values.mock) }
     if (values.graph) writeFileSync(values.graph, JSON.stringify(graph, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
     if (values.json) {
       for (const event of events.slice(0, -1)) {
-        if (event.type !== 'thinking') console.log(JSON.stringify(event))
+        if (!native && event.type !== 'thinking') console.log(JSON.stringify(event))
       }
       console.log(JSON.stringify({ type: 'task_graph', ...graph }))
       console.log(JSON.stringify(last))

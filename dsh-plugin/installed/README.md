@@ -16,6 +16,13 @@ OOO_TEST_INSTALLED=1 node --test dsh-plugin/plan.test.mjs
 ./ooo harness auto --max-requests 4 --file README.md "根据文档列出三个离线验收步骤"
 ```
 
+## 选择执行方式
+
+- `--engine auto` 是已安装宿主真实运行的默认值。用 `./ooo harness plan --mock --engine auto "起草一封交接邮件"` 做不收费的路由预览。原生预览只给出选择和原因，不装插件、不读正文、不生成任务图。真实 OOO 规划预览可能调用模型。
+- `--engine native` 保留宿主自身的模型调用和工具选择。加载 `native.mjs` 限制模型、请求数、输出、工具名及可读取路径，并记录请求回执。仅在有外部来源时为该路线安装相同的 `ooo_source` 工具，跳过 OOO 模型路由。原生模型可能不使用所有授权输入，也不执行 OOO 的答案修订、校准和本地验收。强制原生与显式契约、分支策略、固定成本参数、非自适应策略、强制模型复核等冲突时会报错。
+- `--engine ooo` 后再由 `--strategy` 选择 OOO 内部策略。固定开发宿主和未指定引擎的 `--mock` 使用 OOO。原生路线没有脚本化的执行模拟。
+- `--json` 和 `--graph` 都给出 `engineDecision`。原生路线给出 `attemptedInputs`、`blocked`、`timings`、`usage` 和 `attempts`。原生循环的每次模型轮次和每次工具调用都消耗节点额度。原生会发送宿主系统提示、工作目录等上下文，已有材料可能被重复计入后续请求。请仅在可发送这些信息的目录使用。
+
 ## 实现范围
 
 - `launch.mjs` 以独立的 HOME 和 DSH_HOME 创建临时 headless 配置。安装时不传密钥。单次任务禁用自动标题、额外会话日志、插件清单及自动重试，以便核对调用次数。设置只读权限且禁止交互式批准。
@@ -23,5 +30,5 @@ OOO_TEST_INSTALLED=1 node --test dsh-plugin/plan.test.mjs
 - `pack.mjs` 在构建时把固定版工具接口换成 `tools.mjs`。每项输入使用一个原生 `ctx.tools.execute()` 批次。宿主文件读取串行，清单绑定的 `ooo_source` 支持并行。模型不能指定 Shell 命令和远程工具参数。可信测试需单独启用 `--allow-tests`。详见[成本调度、交付校验与慢工具](../PLANNING.md)。
 - 使用 `--branch` 指定条件读取，`--semantic local` 仅在本地验收，`--semantic model` 另发无工具复核请求。修订和复核共享原预算。详见[示例与边界](../PLANNING.md#条件分支与语义验收)。
 - 命令返回时清理临时配置、会话和原始轨迹。不能用此次会话 ID 恢复对话。`--graph 新文件.json` 可保留任务图。总用量看 `--json` 中 `task_graph.usage`，外层会话只看到最终一次生成。令牌上限依赖服务端回报，最后一次输入可能使总量超出预算。
-- 真实任务默认在当前目录的 `.ooo/latency-v1-*.json` 积累本地耗时。用 `--no-calibration` 或 `--costs` 停止读写。没有显式验收文件时会从任务和已读证据中提取可测要求，`--no-inference` 可关闭新增规则。详见[校准与验收](../PLANNING.md)。
-- 每次命令都承担临时安装和启动成本。当前试用用于验证接入，未测量相对原生 Harness 的提速。
+- OOO 真实任务默认在当前目录的 `.ooo/latency-v1-*.json` 积累本地耗时。用 `--no-calibration` 或 `--costs` 停止读写。没有显式验收文件时会从任务和已读证据中提取可测要求，`--no-inference` 可关闭新增规则。详见[校准与验收](../PLANNING.md)。
+- 临时配置、按需安装和冷启动都会影响耗时。比较速度时用同一计时口径，单独记录工具和模型重叠时间。

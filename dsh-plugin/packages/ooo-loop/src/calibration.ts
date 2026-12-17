@@ -70,7 +70,7 @@ export function observe(job: Workload, trace: DagTraceFile, now = Date.now()): S
   const { budget, planning } = trace
   const estimate = planning?.estimate
   if (!budget || !estimate || !budget.usage.requests || budget.usage.reported !== budget.usage.requests
-    || budget.attempts.some(a => a.stage === 'retry' || a.stage === 'audit')
+    || budget.attempts.some(a => a.stage === 'retry' || a.stage === 'audit' || a.stage === 'reference')
     || planning.validation?.passed === false || planning.repairReason || (planning.validation?.attempts.length ?? 0) > 1) return
   const elapsed = new Map(trace.traces.map(t => [t.id, t.settledAt - t.startedAt]))
   const tools = job.tools.flatMap((id, i) => {

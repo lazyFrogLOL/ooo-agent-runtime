@@ -1,7 +1,7 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { PlannerConfig } from './planner.ts'
 
-type Stage = 'plan' | 'repair' | 'reason' | 'retry' | 'audit'
+type Stage = 'plan' | 'repair' | 'reason' | 'retry' | 'audit' | 'reference'
 export interface RequestLimit {
   stage: Stage
   maxTokens: number
@@ -45,7 +45,7 @@ export class PlanBudget {
 
   /** Output is capped on the wire. Total usage includes prompt and cached
    * tokens, known only after a call. Never estimate a missing receipt as 0. */
-  allowance(stage: Stage, pending: number, auditPending = false): RequestLimit {
+  allowance(stage: Stage, pending: number, auditPending: boolean | number = false): RequestLimit {
     const { usage, limits } = this.snapshot()
     if (usage.requests + 1 + pending > limits.maxRequests) throw new Error('request budget exhausted')
     if (usage.requests !== usage.reported) throw new Error('missing token usage, cannot admit another request')
@@ -53,8 +53,8 @@ export class PlanBudget {
       limits.maxTokens - usage.inputTokens - usage.outputTokens)
     if (left <= pending) throw new Error('token budget exhausted')
     const equalShare = Math.floor(left / (pending + 1))
-    if (stage === 'plan' || stage === 'repair' || stage === 'audit') {
-      return { stage, maxTokens: Math.min(equalShare, stage === 'audit' ? 768 : 2048), effort: 'off' }
+    if (stage === 'plan' || stage === 'repair' || stage === 'audit' || stage === 'reference') {
+      return { stage, maxTokens: Math.min(equalShare, stage === 'audit' || stage === 'reference' ? 768 : 2048), effort: 'off' }
     }
     // The last worker needs a real delivery slot. Give other pending workers
     // headroom based on receipts, sharing equally when the budget is tiny.
@@ -64,7 +64,7 @@ export class PlanBudget {
     const typical = spent.length ? Math.ceil(spent.reduce((a, b) => a + b, 0) / spent.length) : equalShare
     const downstream = Math.min(equalShare, Math.max(384, Math.ceil(typical * 1.25)))
     const reserved = workers > 0 ? Math.min(equalShare, 1024) + (workers - 1) * downstream : 0
-    const hold = reserved + (auditPending ? Math.min(768, equalShare) : 0)
+    const hold = reserved + Number(auditPending) * Math.min(768, equalShare)
     // Bound borrowing to avoid starving later branches. Every new call
     // recalculates this from actual output, total usage and newly spawned work.
     const cap = workers === 0 ? left : Math.floor(equalShare * (stage === 'retry' ? 1.5 : 1.35))
