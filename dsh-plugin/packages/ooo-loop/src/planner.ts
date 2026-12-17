@@ -1,6 +1,7 @@
 /** Translate an untrusted model proposal to a bounded, read-only task graph. */
 import type { TokenUsage, ToolSchema } from '@deepseek-ai/dsh-llm'
-import { CONTRACT, type Validation } from './answer-check.ts'
+import { CONTRACT, type Inferred, type Validation } from './answer-check.ts'
+import { learn, workload, type Family, type Sample } from './calibration.ts'
 import { COSTS, estimate, type Estimate } from './cost.ts'
 import { SOURCES } from './source-config.ts'
 import { z } from 'zod'
@@ -34,7 +35,9 @@ export const PLANNER_CONFIG_SCHEMA = z.strictObject({
       ['', '.', '..', '.git', '.ooo'].includes(part)) && !/(^|\/)(\.env(\..*)?|id_rsa|id_ed25519|[^/]*\.(pem|key))$/i.test(path),
   )).max(32).refine(files => new Set(files).size === files.length, 'duplicate input file').default([]),
   costs: COSTS,
+  calibration: z.enum(['installed', 'pinned']).optional(),
   contract: CONTRACT.optional(),
+  inference: z.boolean().default(true),
   sources: SOURCES,
   allowTests: z.boolean().default(false),
   allowProxyDns: z.boolean().default(false),
@@ -63,6 +66,7 @@ export interface PlanningRecord {
   routeReason: string
   estimate?: Estimate
   validation?: Validation
+  inferred?: Inferred | undefined
   planningRequests: number
   workerEffort: 'off' | 'low'
   repairReason?: string
@@ -140,9 +144,14 @@ type Decision = Pick<PlanningRecord, 'strategy' | 'routeReason'> & { estimate: E
 
 /** No model call and no file bodies. Prefer planning whenever the read set is
  * ambiguous, a later step depends on a decision, or work needs separate stages. */
-export function chooseStrategy(config: PlannerConfig, request: string, hostLimit?: number): Decision {
+export function familyOf(request: string): Family {
   const extraction = /提取|标题|摘录|逐字|列出|\b(extract|quote|list)\b/i.test(request) && !quantitative.test(request)
-  const cost = estimate(config, hostLimit, extraction)
+  return extraction ? 'extract' : quantitative.test(request) ? 'compute' : 'general'
+}
+
+export function chooseStrategy(config: PlannerConfig, request: string, hostLimit?: number, samples?: Sample[]): Decision {
+  const job = workload(config, familyOf(request))
+  const cost = estimate(config, hostLimit, job.family === 'extract', samples && learn(job, samples))
   const dag = (routeReason: string): Decision => ({ strategy: 'dag', routeReason, estimate: { ...cost, choice: 'planner' } })
   const direct = (routeReason: string): Decision => ({ strategy: 'direct', routeReason, estimate: { ...cost, choice: 'direct' } })
   if (config.strategy === 'dag') return dag('指定生成任务图')
@@ -202,6 +211,8 @@ export function lengthConstraint(request: string) {
   const whole = /(?:正文|全文|整篇|整份|全篇|整段回答|总字数|回答|回复)[共请应须需在\s]*(?:限制在|不超过|最多|限于?|控制在)\s*(\d{1,5})\s*字(?!节)/u
   const part = /(?:不超过|最多|限于?)\s*(\d{1,5})\s*字(?!节)|(\d{1,5})\s*字(?:以?内|以下)/u
   const total = whole.exec(request)
+    ?? /(?:正文|全文|整篇|整份|全篇|整段回答|总字数|回答|回复)\s*(\d{1,5})\s*字(?:以?内|以下)/u.exec(request)
+    ?? /\b(?:answer|response|reply)\s+(?:must be |in |of )?(?:at most |no more than |up to )(\d{1,5})\s*characters?\b/i.exec(request)
   const local = part.exec(request)
   const n = Number(total?.[1] ?? local?.[1] ?? local?.[2])
   if (!n) return

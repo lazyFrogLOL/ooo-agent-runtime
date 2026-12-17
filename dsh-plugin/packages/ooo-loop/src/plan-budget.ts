@@ -9,6 +9,7 @@ export interface RequestLimit {
 }
 interface Attempt extends RequestLimit {
   node: string
+  firstTokenMs?: number
   usage?: TokenUsage
 }
 
@@ -56,10 +57,11 @@ export class PlanBudget {
     return { stage, maxTokens, effort: stage === 'reason' ? this.workerEffort : 'off' }
   }
 
-  begin(node: string, limit: RequestLimit): (usage: TokenUsage) => void {
+  begin(node: string, limit: RequestLimit) {
+    const started = performance.now()
     const attempt: Attempt = { node, ...limit }
     this.attempts.push(attempt)
-    return (usage) => {
+    const receipt = (usage: TokenUsage) => {
       attempt.usage = usage
       if (usage.outputTokens > limit.maxTokens) throw new Error('provider exceeded output token budget')
       const total = this.snapshot().usage
@@ -67,5 +69,8 @@ export class PlanBudget {
         throw new Error('total token budget exceeded after provider usage report')
       }
     }
+    return { receipt, firstToken() {
+      attempt.firstTokenMs ??= Math.round(performance.now() - started)
+    } }
   }
 }

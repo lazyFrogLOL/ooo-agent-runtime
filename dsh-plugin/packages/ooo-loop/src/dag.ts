@@ -29,11 +29,12 @@ import {
 import { runToolNode, toolMode, visibleTools } from './dag-tools.ts'
 import { z } from 'zod'
 import { runOutOfOrder, TaskGraph, type NodeTrace, type OooNode } from './scheduler.ts'
+import { localHistory, observe, workload } from './calibration.ts'
 import { answerChecker, type Validation } from './answer-check.ts'
 import { PlanBudget, type RequestLimit } from './plan-budget.ts'
 import { validatePlan, type DagConfig, type DagNodeConfig } from './graph-config.ts'
 import {
-  chooseStrategy, compilePlan, directPlan, RepairablePlanError, expansionTool, expandSubtasks,
+  chooseStrategy, compilePlan, directPlan, familyOf, RepairablePlanError, expansionTool, expandSubtasks,
   lengthConstraint, measuredLength, plannerInstructions, workerEffort, workerInstructions,
   type PlannerConfig, type PlanningRecord,
 } from './planner.ts'
@@ -124,7 +125,7 @@ async function runReasonNode(
     signal,
   }
   signal.throwIfAborted()
-  const receipt = meter?.budget.begin(config.id, meter.limit)
+  const charge = meter?.budget.begin(config.id, meter.limit)
   const stream = route.preparedCall?.stream(request) ?? ctx.llm.stream(request)
   let output = ''
   const toolCalls: SpawnedCall[] = []
@@ -138,13 +139,14 @@ async function runReasonNode(
     capture?.push({ time: Date.now(), chunk })
     if (chunk.type === 'usage') {
       usage = { ...chunk.usage }
-      receipt?.(usage)
+      charge?.receipt(usage)
     }
     if (chunk.type === 'block-start') {
       if (open.has(chunk.index)) throw new Error(`dag node "${config.id}": duplicate block start`)
       open.set(chunk.index, chunk.blockType)
     }
     if (chunk.type === 'tool-call-delta' || chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+      charge?.firstToken()
       const kind = chunk.type.slice(0, -'-delta'.length)
       const expected = open.get(chunk.index)
       if (expected && expected !== kind) throw new Error(`dag node "${config.id}": mismatched block delta`)
@@ -293,9 +295,11 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
   const bounded = { ...runtime, signal }
   const request = (runtime.input ?? []).flatMap(m => m.role === 'user'
     ? m.content.flatMap(b => b.type === 'text' ? [b.text] : []) : []).join('\n')
-  const decision = chooseStrategy(config, request, runtime.maxParallelTools)
+  const history = localHistory(config, runtime.provider, runtime.model)
+  const decision = chooseStrategy(config, request, runtime.maxParallelTools, history?.samples)
   const effort = workerEffort(decision.estimate.choice === 'planner' ? 'dag' : 'direct', request)
   const budget = new PlanBudget(config, effort)
+  let inferred: PlanningRecord['inferred']
   let validation: Validation | undefined
   const attemptedInputs: string[] = []
   let record: PlanningRecord | undefined
@@ -303,6 +307,7 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     signal.throwIfAborted()
     const preview = config.mode === 'preview'
     const checker = answerChecker(config, request)
+    inferred = checker.inferred
     validation = checker.validation
     const { choice, split } = decision.estimate
     const generated = choice !== 'planner'
@@ -311,7 +316,7 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     const { dag, answer, ...meta } = generated
     requireInputs(runtime.ctx, dag.nodes)
     const planning: PlanningRecord = {
-      startedAt, endedAt: Date.now(), workerEffort: effort, ...decision, ...meta, outputNode: dag.outputNode, nodes: dag.nodes,
+      startedAt, endedAt: Date.now(), workerEffort: effort, ...decision, ...meta, inferred, outputNode: dag.outputNode, nodes: dag.nodes,
       ...dag.fusedTasks ? { fusedTasks: dag.fusedTasks } : {},
       ...dag.deferredInputs ? { deferredInputs: dag.deferredInputs } : {},
     }
@@ -326,11 +331,15 @@ export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig)
     // Reject plans without enough remaining budget before opening any inputs.
     budget.allowance('reason', dag.nodes.filter(n => n.kind === 'reason').length - 1)
     const length = lengthConstraint(request)
-    await executeDag({ ...bounded, dag, maxParallelTools: decision.estimate.parallel },
+    const trace = await executeDag({ ...bounded, dag, maxParallelTools: decision.estimate.parallel },
       { config, planning, budget, length, checker, attemptedInputs })
+    if (history && !signal.aborted) {
+      const row = observe(workload(config, familyOf(request)), trace)
+      if (row) history.append(row)
+    }
   } catch (error) {
     if (config.failureTracePath) {
-      const summary = { ...decision, validation, attemptedInputs, lengthCheck: record?.lengthCheck,
+      const summary = { ...decision, inferred, validation, attemptedInputs, lengthCheck: record?.lengthCheck,
         elapsedMs: Date.now() - startedAt, budget: budget.snapshot() }
       await writeFile(config.failureTracePath, JSON.stringify(summary), { mode: 0o600 }).catch(() => {})
     }
@@ -419,7 +428,7 @@ async function executeDag(
       const target = Math.max(1, Math.floor(limit * 0.45))
       shorten = scope === 'whole'
         ? `草稿有 ${size} 字符。将全文压缩至约 ${target} 个字符，最多 ${limit} 字符。不写标题、示例或代码块。删去不必要的命令和路径，不重复同一命令。保留所有版本号、关键命令及参数、限制、付费边界和出处，按原任务逐项检查，用紧凑短句，出处合并为一行。`
-        : `完整返回草稿，只改末段。末段约 ${target} 字符，最多 ${limit} 字符。不要重复前面的数字。`
+        : `完整返回草稿，只替换最后一行。该行实测有 ${size} 个字符，已超限。改成一句约 ${target} 字符，最多 ${limit} 字符。删掉重复的数字、英文专名和长度标记。`
     }
     const maxChars = config.contract?.maxChars
     const count = Array.from(result.text).length

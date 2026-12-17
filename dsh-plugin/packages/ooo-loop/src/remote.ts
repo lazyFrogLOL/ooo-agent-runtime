@@ -134,6 +134,8 @@ export async function remoteSource(source: Exclude<Source, { kind: 'test' }>, si
     return JSON.stringify(obj, [...keys, 'spdx_id', 'name'])
   }
   const { body } = await send(new URL(source.url))
-  return body.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
-    .replace(/<[^>]{1,2048}>/g, ' ').replace(/\s+/g, ' ').trim()
+  const clean = body.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+  const title = /<title\b[^>]*>([^<>]{1,200})<\/title\s*>/i.exec(clean)?.[1]?.replace(/\s+/g, ' ').trim()
+  const text = clean.replace(/<[^>]{1,2048}>/g, ' ').replace(/\s+/g, ' ').trim()
+  return title ? 'HTML title: ' + title + '\n' + text : text
 }

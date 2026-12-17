@@ -181,3 +181,16 @@ test('explicit contract with no repair budget does not expose a draft on failure
   assert.deepEqual(failure.validation.attempts,[{node:'answer',issues:['json:invalid']}])
   assert.doesNotMatch(out.stdout,/直接回答，已读取/)
 })
+
+test('preview exposes inferred checks without materializing input or calibration history', t => {
+  const { run, file, inputs, cwd } = fixture(t)
+  const out = run('plan', ...inputs, '--graph', file, '分析全部文件。输出 JSON 对象，字段为 sku、cost（数字），禁止额外字段。')
+  assert.equal(out.status, 0, out.stderr)
+  const graph = JSON.parse(readFileSync(file, 'utf8'))
+  assert.deepEqual(graph.inferred.schema.required, ['sku', 'cost'])
+  assert.deepEqual(graph.inferred.schema.properties.cost, { type: 'number' })
+  assert.equal(graph.inferred.schema.additionalProperties, false)
+  assert.equal(graph.estimate.calibration, undefined)
+  assert.equal(existsSync(join(cwd, '.ooo')), false)
+  assert.doesNotMatch(JSON.stringify(graph), /PRIVATE_FIXTURE/)
+})

@@ -31,7 +31,7 @@ function report(trace, mode, mock) {
   // Keep raw file contents, tool results and model responses out of graph exports.
   return {
     version: 3, mode, mock, outputNode, strategy, routeReason, planningRequests, repairReason, workerEffort: planning.workerEffort,
-    lengthCheck: planning.lengthCheck, validation: planning.validation, estimate: planning.estimate,
+    inferred: planning.inferred, lengthCheck: planning.lengthCheck, validation: planning.validation, estimate: planning.estimate,
     timings: trace.traces?.map(({ id, kind, startedAt, settledAt }) => ({
       id, kind, startMs: startedAt - trace.startedAt, durationMs: settledAt - startedAt,
     })),
@@ -72,6 +72,7 @@ function format(graph) {
 async function main(host, tsx, action, args) {
   const installed = host === '--installed'
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    'no-calibration': { type: 'boolean' }, 'no-inference': { type: 'boolean' },
     sources: { type: 'string' }, costs: { type: 'string' }, contract: { type: 'string' }, schema: { type: 'string' },
     'allow-tests': { type: 'boolean' }, 'allow-proxy-dns': { type: 'boolean' },
     'max-requests': { type: 'string' }, strategy: { type: 'string' },
@@ -86,6 +87,8 @@ async function main(host, tsx, action, args) {
     if (installed) console.log('Runs the installed Harness CLI in a temporary profile. No session resume.')
     console.log('--sources inputs.json adds approved public HTTPS, GitHub, read-only MCP and Node tests (requires --allow-tests).')
     console.log('--allow-proxy-dns additionally trusts 198.18.0.0/15 from a local DNS proxy. Never use on untrusted networks.')
+    console.log('Use --no-inference to disable additional local answer rules. Explicit --schema or --contract takes precedence.')
+    console.log('Uses local latency history under .ooo. --no-calibration or --costs disables reading and learning.')
     console.log('--costs profile.json sets latency estimates. --contract checks.json or --schema draft07.json validates final output.')
     console.log('--strategy adaptive|dag|direct. Direct reads ALL supplied inputs. Direct preview uses no model.')
     console.log('In DAG mode the provider receives the task and file names. Execution sends selected contents.')
@@ -125,7 +128,8 @@ async function main(host, tsx, action, args) {
   if (!Array.isArray(sources) || files.length + sources.length > 32) throw Error('Expected at most 32 inputs')
   if (values.mock && action === 'auto' && sources.some(s => s.kind !== 'test')) throw Error('Mock execution cannot call remote sources')
   if (sources.some(s => s.kind === 'test') && !values['allow-tests']) throw Error('Trusted Node tests require --allow-tests')
-  const extensions = { contract, costs, sources, allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
+  const calibration = values.mock || values['no-calibration'] || costs !== undefined ? undefined : installed ? 'installed' : 'pinned'
+  const extensions = { contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
   const workspace = process.cwd()
   const mode = action === 'plan' ? 'preview' : 'execute'
   const dir = mkdtempSync(join(tmpdir(), 'ooo-plan-'))
@@ -142,8 +146,8 @@ async function main(host, tsx, action, args) {
     if (child.error) throw child.error
     if (child.status !== 0) {
       if (existsSync(failureTracePath)) {
-        const { strategy, routeReason, estimate, validation, attemptedInputs, lengthCheck, elapsedMs, budget } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
-        if (values.json) console.log(JSON.stringify({ type: 'task_error', strategy, routeReason, estimate, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
+        const { strategy, routeReason, estimate, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, budget } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
+        if (values.json) console.log(JSON.stringify({ type: 'task_error', strategy, routeReason, estimate, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
         console.error(`失败前模型请求 ${budget.usage.requests} 次，已上报 ${budget.usage.reported} 次，输入 ${budget.usage.inputTokens} / 输出 ${budget.usage.outputTokens} tokens`)
       }
       if (child.stdout) {
