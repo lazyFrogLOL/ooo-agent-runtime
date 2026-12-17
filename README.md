@@ -35,6 +35,18 @@ OOO_TEST_INSTALLED=1 node --test dsh-plugin/plan.test.mjs
   "根据所给文件输出 JSON 对象。对应关系 amount=F1#/amount。"
 ```
 
+### 轻量乱序执行
+
+已安装宿主可显式使用 `--engine lite`。这条路线支持一条动态查询链和独立后台任务，跳过模型预规划。默认路由保持不变。以下示例离线运行真实本地测试，最终回答为模拟文本。仅对已审查的测试启用 `--allow-tests`。
+
+```bash
+./ooo harness auto --engine lite --mock --json --max-requests 1 \
+  --sources dsh-plugin/examples/lite.json --allow-tests \
+  "读取 release。根据 report 名称只查对应的订单金额。另查 checks，报告回归结果。"
+```
+
+查看 `task_graph` 的 `background`、`discoveries` 和 `timings`。F4 在后台跑调度器回归，F1 返回版本对应的报告名后即可读取 F2，F3 不会执行。这条路径不保证语义选择正确。详见[适用范围与限制](dsh-plugin/PLANNING.md#轻量乱序执行)。
+
 ### 让慢工具和后续查询重叠
 
 把允许查询的文件和工具列在清单里，直接描述任务。下面的预览使用真实模型推导依赖，会产生 API 费用，但不会读取输入正文。换成 `auto` 会访问 GitHub 和 Microsoft Learn。

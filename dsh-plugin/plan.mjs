@@ -65,6 +65,7 @@ function report(trace, mode, mock) {
 }
 
 function format(graph) {
+  if (graph.engine === 'lite') return 'lite  ' + graph.routeReason + '  ' + graph.attemptedInputs.join(' → ')
   if (graph.engine === 'native') return 'native  ' + graph.engineDecision.reason
   const all = graph.finalNodes ?? graph.nodes
   const ordered = new Map()
@@ -115,7 +116,7 @@ async function main(host, tsx, action, args) {
   if (values.help) {
     console.log(`Usage: ./ooo ${installed ? 'harness ' : ''}${action} [--file FILE]... [--model ID] [--max-nodes N] [--max-requests N] [--graph NEW.json] [--json] [--mock] "task"`)
     if (installed) console.log('Runs the installed Harness CLI in a temporary profile. No session resume.')
-    if (installed) console.log('--engine auto|native|ooo. Auto uses the stock loop for open tasks and OOO for policies, structured results or approved external tools.')
+    if (installed) console.log('--engine auto|native|ooo|lite. Lite uses one named trigger, independent Jobs and just-in-time reads. Auto uses the stock loop for open tasks and OOO for policies, structured results or approved external tools.')
     console.log('--discover auto infers dependencies from task and approved names. Manual chain: --discover F1=F3,F4=F5,F6. Repeat for independent groups.')
     console.log('--dispatch auto|ready|batch. Auto compares estimated durations. Depth defaults to 2 (--max-spawn-depth 1..4, --max-spawned-calls 1..16).')
     console.log('--sources inputs.json adds approved public HTTPS, GitHub, read-only MCP and Node tests (requires --allow-tests).')
@@ -180,19 +181,20 @@ async function main(host, tsx, action, args) {
   if (auto && values.dispatch !== undefined && !['auto','ready','batch'].includes(values.dispatch)) throw Error('Invalid dispatch')
   const inferDispatch = auto ? values.dispatch ?? 'auto' : undefined
   const discovery = auto ? undefined : discoveryPolicy(task,explicit,values.dispatch,count,infer)
-  if (auto && values.mock) throw Error('Dependency inference requires a model. For offline preview supply explicit --discover groups')
+  if (values.engine === 'lite' && (values.discover.length || values.dispatch || discovery || !infer)) throw Error('Lite needs implicit routing, no --dispatch or --discover')
+  if (auto && values.mock && values.engine !== 'lite') throw Error('Dependency inference requires a model. For offline preview supply explicit --discover groups')
   if (discovery) {
     const depths = discovery.groups.map(g => 1 + (g.then?.length ?? 0))
     if (Math.max(...depths) > limits.maxSpawnDepth || depths.reduce((a,b) => a+b,0) > limits.maxSpawnedCalls) throw Error('Discovery exceeds spawn limits')
   }
   if (discovery && (branch !== undefined || strategy !== 'adaptive')) throw Error('Discovery requires adaptive strategy and no --branch')
   if (discovery && values.mock && action === 'auto') throw Error('Use plan --mock to preview discovery. Execution needs a real decision')
-  const extensions = { inferDispatch, discovery, branch, semantic, contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
+  const extensions = { inferDispatch: values.engine === 'lite' ? undefined : inferDispatch, discovery, branch, semantic, contract, costs, sources, calibration, inference: !values['no-inference'], allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
   const workspace = process.cwd()
   const mode = action === 'plan' ? 'preview' : 'execute'
   if (!['auto','local','model','independent'].includes(semantic)) throw Error('Unknown --semantic mode')
   const requested = values.engine ?? (installed && !values.mock ? 'auto' : 'ooo')
-  if (!installed && requested !== 'ooo') throw Error('--engine auto/native requires the installed Harness')
+  if (!installed && requested !== 'ooo') throw Error('--engine auto/native/lite requires the installed Harness')
   const engineDecision = selectEngine(requested, task, { ...extensions, ...limits, files, strategy })
   const { engine } = engineDecision
   const native = engine === 'native'
@@ -216,7 +218,7 @@ async function main(host, tsx, action, args) {
     const child = await launch({
       host, tsx, dir, task, model: values.model, json: true, capture: true,
       settings: { engine, agents: [], planner: { mode, files, inputBytes, strategy, ...limits, ...extensions, tracePath, failureTracePath, workspace } },
-      script: values.mock ? fixture([...files, ...sources]) : undefined,
+      script: values.mock ? engine === 'lite' ? [{text:'[mock] lite'}] : fixture([...files, ...sources]) : undefined,
     })
     const receipt = native && existsSync(tracePath) ? JSON.parse(readFileSync(tracePath, 'utf8')) : undefined
     const incomplete = native && discovery && discovery.groups.some(g =>
@@ -229,8 +231,8 @@ async function main(host, tsx, action, args) {
     if (child.error) throw child.error
     if (child.status !== 0) {
       if (existsSync(failureTracePath)) {
-        const { strategy, routeReason, estimate, discoveries, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, budget } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
-        if (values.json) console.log(JSON.stringify({ type: 'task_error', ...meta, strategy, routeReason, estimate, discoveries, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
+        const { strategy, routeReason, estimate, discoveries, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, budget, background, timings, planningRequests } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
+        if (values.json) console.log(JSON.stringify({ type: 'task_error', ...meta, strategy, routeReason, estimate, discoveries, branch, inferred, validation, attemptedInputs, lengthCheck, elapsedMs, background, timings, planningRequests, ...budget }))
         console.error(`失败前模型请求 ${budget.usage.requests} 次，已上报 ${budget.usage.reported} 次，输入 ${budget.usage.inputTokens} / 输出 ${budget.usage.outputTokens} tokens`)
       }
       if (child.stdout) {
@@ -245,7 +247,8 @@ async function main(host, tsx, action, args) {
     const events = child.stdout.trim().split('\n').map(line => JSON.parse(line))
     const last = events.at(-1)
     if (last?.type !== 'final' || !last.text?.trim()) throw Error('Missing final answer')
-    const graph = native ? { ...meta, version:3, mode, strategy:engine, ...receipt }
+    const graph = engine === 'lite' ? { ...meta, version:3, mode, strategy:engine, ...JSON.parse(readFileSync(tracePath,'utf8')) }
+      : native ? { ...meta, version:3, mode, strategy:engine, ...receipt }
       : { ...meta, ...report(JSON.parse(readFileSync(tracePath, 'utf8')), mode, !!values.mock) }
     if (values.graph) writeFileSync(values.graph, JSON.stringify(graph, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
     if (values.json) {

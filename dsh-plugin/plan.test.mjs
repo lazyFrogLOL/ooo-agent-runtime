@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { fieldLookup, liteRoots, nextName } from './installed/lite-roots.mjs'
+import { startJob } from './installed/job.mjs'
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'ooo-plan-test-'))
@@ -423,3 +425,203 @@ test('automatic dispatch is visible in a zero-request two-level preview',t => {
   assert.deepEqual(g.nodes.map(n=>n.id),['F1','F2','decide-1','decide-1-2','answer'])
   assert.deepEqual(g.deferredInputs,['F3','F4','F5','F6'])
 })
+
+test('lite is opt-in and refuses mandatory policies without a fallback', () => {
+  const cfg = {...base, files:[], sources:[{name:'index'},{name:'slow'}]}
+  const task = '读取 index。另查 slow。'
+  assert.equal(selectEngine('auto',task,cfg).engine,'ooo')
+  assert.equal(selectEngine('lite',task,cfg).engine,'lite')
+  for (const extra of [{branch:{}},{contract:{}},{costs:{}},{semantic:'independent'},{strategy:'dag'}]) {
+    assert.throws(() => selectEngine('lite',task,{...cfg,...extra}), /cannot enforce/)
+  }
+  assert.throws(() => selectEngine('lite',task+'交付前请独立复核。',cfg), /mandatory-review/)
+})
+
+test('lite only opens explicitly named roots and reserves a continuation slot', () => {
+  const config = {
+    files: [], sources: ['west','slow','east','index'].map(name => ({name})),
+    maxNodes: 6, costs: { maxParallel: 3 },
+  }
+  const roots = { trigger: 'F4', background: ['F2'], candidates: ['F1','F3'] }
+  assert.deepEqual(liteRoots('读取 index。另查 slow。',config), roots)
+  assert.deepEqual(liteRoots('Read index; Also check slow',config), roots)
+  for (const task of ['读取 index。', '读取 index。另查 index。', '读取 index。另查 slow。另查 slow。',
+    '读取 index。另查 slow 或 west。', '读取 index。另查 unknown。', '先读取 index。另查 slow。不要查 slow。',
+    '举例。读取 index。另查 slow。', '读取 index。读取 east。另查 slow。']) {
+    assert.throws(() => liteRoots(task,config), /[Ll]ite|Ambiguous|planner/)
+  }
+  const task = '读取 index。另查 slow。'
+  for (const overrides of [{costs:{maxParallel:1}}, {maxNodes:4}, {files:['index']}, {files:['report']}]) {
+    assert.throws(() => liteRoots(task,{...config,...overrides}))
+  }
+})
+
+test('lite follows an unambiguous field and rejects missing or plural keys', () => {
+  const once = fieldLookup('根据 service 名称只查对应资料。')
+  const repeat = fieldLookup('根据每次返回的 next 中的名称选对应报告，逐笔查到 next 为空。')
+  assert.deepEqual(once, {field:'service', repeat:false})
+  assert.deepEqual(repeat, {field:'next', repeat:true})
+  assert.equal(fieldLookup('根据 a 名称和根据 b 名称只查询匹配项。'), undefined)
+  assert.equal(fieldLookup('根据 service 名称分析文档。'), undefined)
+  assert.equal(nextName({service:'east'}, once), 'east')
+  assert.equal(nextName({next:{west:'2.0'}}, repeat), 'west')
+  for (const next of [{}, '', null]) assert.equal(nextName({next},repeat), null)
+  for (const next of [{a:1,b:2}, 2, [], false, undefined]) assert.throws(() => nextName({next}, repeat))
+  assert.throws(() => nextName(Object.create({next:'west'}), repeat))
+  assert.throws(() => nextName({service:''}, once))
+})
+
+// A gated registry stub makes ordering, cleanup and owner checks deterministic.
+function registry() {
+  const log = []
+  let worker, state = {status:'running'}
+  function check(id,owner,op) {
+    assert.equal(id,'job1')
+    assert.equal(owner,'agent1')
+    log.push(op)
+  }
+  return {
+    log,
+    start({owner,run}) {
+      assert.equal(owner,'agent1')
+      worker = run()
+      worker.done.then(result => { state = result })
+      return 'job1'
+    },
+    wait(id,ms,owner) {
+      check(id,owner,'wait')
+      return worker.done
+    },
+    get(id,owner) { check(id,owner,'get'); return state },
+    read(id,owner) { check(id,owner,'read'); return state },
+    kill(id,owner) { check(id,owner,'kill'); worker.cancel() },
+    remove(id,owner) { check(id,owner,'remove'); assert.notEqual(state.status,'running') },
+  }
+}
+
+test('lite Jobs register the owner waiter before executing and remove on settlement', async () => {
+  const jobs = registry()
+  const signal = new AbortController().signal
+  assert.throws(() => startJob(jobs,undefined,'F2',signal,500,() => 'bad'))
+  assert.throws(() => startJob(undefined,'agent1','F2',signal,500,() => 'bad'))
+  const job = startJob(jobs,'agent1','F2',signal,500,() => {
+    assert.deepEqual(jobs.log,['wait'])
+    return 'evidence'
+  })
+  assert.deepEqual(jobs.log,['wait'])
+  assert.equal(await job.result, 'evidence')
+  assert.deepEqual(jobs.log,['wait','read','get','remove'])
+  for (const run of [() => '  ', () => { throw Error('unexpected failure') }]) {
+    const bad = registry()
+    await assert.rejects(startJob(bad,'agent1','F3',signal,500,run).result, /background/)
+    assert.equal(bad.log.at(-1),'remove')
+  }
+})
+
+test('lite cancellation and waiter timeout drain the Job without reading partial data', async () => {
+  for (const timeout of [true,false]) {
+    const jobs = registry()
+    const controller = new AbortController()
+    const started = Promise.withResolvers()
+    if (timeout) jobs.wait = async () => { await started.promise; return {status:'running'} }
+    const job = startJob(jobs,'agent1','F2',controller.signal,500,async signal => {
+      started.resolve()
+      await new Promise(resolve => signal.addEventListener('abort',resolve,{once:true}))
+      jobs.log.push('drained')
+      signal.throwIfAborted()
+    })
+    await started.promise
+    if (!timeout) controller.abort()
+    await assert.rejects(job.result, /aborted|did not complete/)
+    assert.ok(jobs.log.includes('kill'))
+    assert.ok(!jobs.log.includes('read'))
+    assert.deepEqual(jobs.log.filter(op => op !== 'get').slice(-2),['drained','remove'])
+  }
+})
+
+if (process.env.OOO_TEST_INSTALLED === '1') {
+  function liteFixture(t) {
+    const {run,cwd} = fixture(t)
+    const names = ['root','unused','slow','middle','end']
+    const sources = names.map(name => ({kind:'test',name,file:name+'.test.mjs'}))
+    writeFileSync(join(cwd,'sources.json'),JSON.stringify(sources))
+    function set(name,row) {
+      writeFileSync(join(cwd,name+'.test.mjs'),"import test from 'node:test'\n" +
+        "test('PRIVATE_FIXTURE', () => { " + (row ? 'console.log('+JSON.stringify(row)+')' : 'throw Error("unused")') + ' })\n')
+    }
+    set('root','{"next":"middle"}')
+    set('middle','{"next":{"end":1}}')
+    set('end','{"next":{}}')
+    set('slow','{"amount":2}')
+    set('unused')
+    const args = ['--mock','--engine','lite','--allow-tests','--sources','sources.json','--json','--max-requests','1']
+    function invoke(mode,...opts) {
+      const task = '读取 root。根据每次返回的 next 名称查对应资料，逐笔查到 next 为空。另查 slow。'
+      const child = run(mode,...args,...opts,task)
+      assert.doesNotMatch(child.stdout,/PRIVATE_FIXTURE/)
+      return {child, events:child.stdout.trim().split('\n').filter(Boolean).map(row=>JSON.parse(row))}
+    }
+    return {invoke,set}
+  }
+
+  test('lite on Harness previews without tools, executes two data-dependent reads with one final request', t => {
+    const {invoke} = liteFixture(t)
+    for (const mode of ['plan','auto']) {
+      const {child,events} = invoke(mode)
+      assert.equal(child.status,0,child.stderr)
+      const g = events.find(e => e.type === 'task_graph')
+      assert.equal(g.engine,'lite')
+      assert.equal(g.planningRequests,0)
+      assert.equal(g.usage.requests,mode === 'auto' ? 1 : 0)
+      assert.deepEqual(g.background,mode === 'auto' ? [{ref:'F3',status:'completed'}] : [])
+      assert.deepEqual(g.attemptedInputs.sort(),mode === 'auto' ? ['F1','F3','F4','F5'] : [])
+      assert.deepEqual(g.discoveries.map(d => [d.selector,d.selected,d.via]),
+        mode === 'auto' ? [['F1','F4','field'],['F4','F5','field']] : [])
+    }
+    for (const args of [['--dispatch','ready'],['--semantic','independent'],['--no-inference']]) {
+      assert.equal(invoke('plan',...args).child.status,1)
+    }
+  })
+
+  test('lite on Harness completes the exclusive file read before starting the Job', t => {
+    const {run,cwd} = fixture(t)
+    writeFileSync(join(cwd,'index.json'),'{"choice":"west"}')
+    const sources = ['east','west','base'].map(name => ({kind:'test',name,file:name+'.test.mjs'}))
+    writeFileSync(join(cwd,'sources.json'),JSON.stringify(sources))
+    for (const source of sources) writeFileSync(join(cwd,source.file),
+      "import test from 'node:test'\ntest('PRIVATE_FIXTURE', () => console.log('passed'))")
+    const child = run('auto','--mock','--json','--engine','lite','--allow-tests','--file','index.json',
+      '--sources','sources.json','--max-requests','1','读取 index.json。根据 choice 名称只查对应资料。另查 base。')
+    assert.equal(child.status,0,child.stderr)
+    const g = child.stdout.trim().split('\n').map(s => JSON.parse(s)).find(e=>e.type==='task_graph')
+    assert.deepEqual(g.attemptedInputs.sort(),['F1','F3','F4'])
+    const [file] = g.timings
+    assert.equal(file.id,'F1')
+    assert.ok(g.timings.find(t => t.id==='F4').startMs >= file.startMs+file.durationMs)
+    assert.doesNotMatch(child.stdout,/PRIVATE_FIXTURE/)
+  })
+
+  test('lite on Harness rejects unknown and repeated keys, ambiguous JSON, and failed Jobs before answering', t => {
+    const {invoke,set} = liteFixture(t)
+    const limited = invoke('auto','--max-spawn-depth','1')
+    assert.equal(limited.child.status,1)
+    const failure = limited.events.find(e => e.type === 'task_error')
+    assert.ok(failure,limited.child.stderr)
+    assert.equal(failure.attemptedInputs.includes('F5'),false)
+    assert.equal(failure.usage.requests,0)
+    for (const root of ['{"next":"missing"}','{"next":"root"}','{"next":"unused","next":"middle"}',null]) {
+      if (root) set('root',root)
+      else { set('root','{"next":"middle"}'); set('slow') }
+      const {child,events} = invoke('auto')
+      assert.equal(child.status,1,child.stdout)
+      assert.equal(events.some(e => e.type === 'final'),false)
+      const g = events.find(e => e.type === 'task_error')
+      assert.ok(g,child.stderr)
+      assert.equal(g.usage.requests,0)
+      assert.equal(g.attemptedInputs.includes('F2'),false)
+      assert.equal(g.background.length,1)
+      assert.notEqual(g.background[0].status,'running')
+      if (!root) assert.equal(g.background[0].status,'failed')
+    }
+  })
+}

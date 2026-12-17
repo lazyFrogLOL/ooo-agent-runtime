@@ -1,0 +1,6 @@
+[
+  {"name":"release","kind":"test","file":"dsh-plugin/examples/release.test.mjs","dataFiles":["dsh-plugin/examples/manifest.json"]},
+  {"name":"current","kind":"test","file":"dsh-plugin/examples/current.test.mjs","dataFiles":["dsh-plugin/examples/order.json"]},
+  {"name":"legacy","kind":"test","file":"dsh-plugin/examples/legacy.test.mjs"},
+  {"name":"checks","kind":"test","file":"dsh-plugin/examples/scheduler.test.mjs","modules":["dsh-plugin/packages/ooo-loop/src/scheduler.ts"],"timeoutMs":60000}
+]

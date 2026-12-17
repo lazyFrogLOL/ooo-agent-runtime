@@ -102,7 +102,7 @@ interface Dependency {
 class WorkerCutoff extends Error {}
 class EmptyAnswer extends Error {}
 
-async function runReasonNode(
+export async function runReasonNode(
   ctx: Context,
   config: DagNodeConfig,
   deps: readonly Dependency[],
@@ -208,7 +208,7 @@ interface DagRuntime {
   onAnswer?: (answer: DagAnswer) => void
 }
 
-function capturedAnswer(capture: AssistantStreamAccumulator, route: LlmCallConfig): DagAnswer {
+export function capturedAnswer(capture: AssistantStreamAccumulator, route: LlmCallConfig): DagAnswer {
   const stream = [...capture.snapshot()]
   const assembled = assembleAssistantStream(stream)
   const message = createAssistantMessage({
@@ -306,7 +306,10 @@ function conditionalPlan(config: PlannerConfig, branch: Branch): GeneratedPlan {
 }
 
 function directPreview(dag: GeneratedPlan, runtime: DagRuntime): DagAnswer {
-  const text = JSON.stringify({ outputNode: dag.outputNode, nodes: dag.nodes })
+  return previewAnswer(JSON.stringify({ outputNode: dag.outputNode, nodes: dag.nodes }),runtime)
+}
+
+export function previewAnswer(text: string, runtime: DagRuntime): DagAnswer {
   const capture = new AssistantStreamAccumulator()
   const time = Date.now()
   capture.push({ time, chunk: { type: 'block-start', index: 0, blockType: 'text' } })

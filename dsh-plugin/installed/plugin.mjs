@@ -2,6 +2,7 @@
 // Inner model calls use the host adapter, never our own route.
 import { LlmAdapter, createUserMessage, expandAssistantStream } from '@deepseek-ai/dsh-llm'
 import { runPlannedTurn } from '../packages/ooo-loop/src/dag.ts'
+import { runLite } from './lite.mjs'
 import { registerSources } from '../packages/ooo-loop/src/sources.ts'
 import { PLANNER_CONFIG_SCHEMA } from '../packages/ooo-loop/src/planner.ts'
 import { MockAdapter } from '../packages/ooo-mock-lab/src/index.ts'
@@ -30,7 +31,8 @@ export function apply(ctx, settings) {
       const { model, signal } = options
       const user = createUserMessage({ content: [{ type: 'text', text: task }], source: { kind: 'user' } })
       let answer
-      await runPlannedTurn({
+      const execute = settings.lite ? runLite : runPlannedTurn
+      await execute({
         ctx, signal, provider, model, sessionId: options.sessionId, input: [user],
         async prepareRequest(limit, requestSignal) {
           const preparedCall = await ctx.llm.prepareCall({

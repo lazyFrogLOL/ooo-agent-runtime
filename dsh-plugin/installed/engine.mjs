@@ -1,9 +1,10 @@
 // This outer choice is independent of direct/split/planner inside the OOO loop.
 // It uses only task text, declared capabilities and metadata. No file body is opened.
 export function selectEngine(requested, task, config) {
-  if (!['auto', 'native', 'ooo'].includes(requested)) throw Error('Expected --engine auto, native or ooo')
+  if (!['auto', 'native', 'ooo', 'lite'].includes(requested)) throw Error('Expected --engine auto, native, lite or ooo')
   const decide = (engine, reason) => ({ requested, engine, reason })
   const fixed = reason => {
+    if (requested === 'lite') throw Error('Lite cannot enforce this option: ' + reason)
     if (requested === 'native') throw Error('Native cannot enforce this option: ' + reason)
     return decide('ooo', reason)
   }
@@ -18,6 +19,7 @@ export function selectEngine(requested, task, config) {
   if (/并行独立|独立并行|各自独立|分别独立|independently in parallel/i.test(task)) return fixed('independent-inputs')
   if (config.discovery?.dispatch === 'batch' || config.inferDispatch === 'batch') return fixed('batch-barrier')
   if ((config.discovery || config.inferDispatch) && requested !== 'native') return decide('ooo', 'dynamic-follow-up')
+  if (requested === 'lite') return decide('lite', 'explicit')
   if (requested === 'native') return decide('native', 'explicit')
   if (config.maxRequests < 2 || config.maxNodes < config.files.length + 2) return decide('ooo', 'tight-budget')
   if (config.files.length && /如果|除非|否则|补查|取决于|再决定|按需|若|选择材料|\b(?:if|unless|skip|avoid|except|before|after)\b/i.test(task)) return decide('ooo', 'staged-work')

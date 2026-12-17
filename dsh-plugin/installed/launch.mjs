@@ -39,7 +39,7 @@ export async function launchInstalled({ dir, settings, script, task, model }) {
   const patch = join(dir, 'task.yml')
   writeFileSync(patch, JSON.stringify([
     { id: 'agent-default-model', config: route },
-    ...useTools ? [{ id: 'ooo-planner', config: { planner: settings.planner, script, toolsOnly: native } }] : [],
+    ...useTools ? [{ id: 'ooo-planner', config: { planner: settings.planner, script, toolsOnly: native, lite: settings.engine === 'lite' } }] : [],
     ...native ? [{ insert: [{ id:'ooo-native-limits', name:join(import.meta.dirname,'native.mjs'),
       config:{ ...settings.planner, model } }] }] : [],
     { id: 'agent-instructions', disabled: true },
