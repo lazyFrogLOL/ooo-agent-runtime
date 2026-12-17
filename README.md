@@ -1,6 +1,6 @@
 # OOO Agent Runtime
 
-OOO 在 DeepSeek Harness 上实现了按依赖调度的 Agent 运行时。等待慢工具时，模型可以先处理其他已就绪分支，提前派发后续查询。当前提供对话和只读代码审查两个入口，处于实验阶段。
+OOO 在 DeepSeek Harness 上实现了按依赖调度的 Agent 运行时。等待慢工具时，模型可以先处理其他已就绪分支，提前派发后续查询。可以用自然语言生成并执行只读任务图，也可以使用普通对话或固定的代码审查流程。目前处于实验阶段。
 
 ## 在本地运行
 
@@ -13,7 +13,62 @@ OOO 在 DeepSeek Harness 上实现了按依赖调度的 Agent 运行时。等待
 ./ooo check
 ```
 
-`demo` 演示静态图、动态追加查询、重启后追问。带 `--mock` 的代码审查会实际读取指定文件，使用脚本化回答验证流程，不评价代码质量。`check` 重建插件，运行 Python、Vitest、打包和 CLI 回归测试。三条命令均无需 API 密钥。
+`demo` 演示静态图、动态追加查询、重启后追问。带 `--mock` 的代码审查会实际读取指定文件，使用脚本化回答验证流程，不评价代码质量。`check` 重建插件，运行 Python、Vitest、打包和 CLI 回归测试。这些离线检查均无需 API 密钥。
+
+### 使用已安装的 DeepSeek Harness
+
+在 macOS 桌面版 `0.3.0-rc.2` 或 `0.3.0-rc.3` 附带的 CLI 上试用。保留原生 Agent Loop，由临时 headless 配置将本次请求交给 OOO。支持单次任务，每次离线安装到新的临时目录，退出时清理会话和原始轨迹。不会在桌面聊天窗口添加按钮。
+
+```bash
+./ooo harness auto --mock --file README.md --file LICENSE "按需补查"
+./ooo harness plan --mock --file README.md "列出验收步骤"
+OOO_TEST_INSTALLED=1 node --test dsh-plugin/plan.test.mjs
+```
+
+默认用 `./ooo setup` 已备好的构建依赖打包。指定 `OOO_HARNESS_TGZ` 指向受信任的本地插件包可跳过构建，`OOO_DSH_BIN` 可指定宿主 CLI 路径。去掉 `--mock` 会使用环境变量 `DEEPSEEK_API_KEY`，可能产生费用。参数和用量口径沿用下方 `plan`、`auto`。详见[本机试用说明](dsh-plugin/installed/README.md)。
+
+### 成本调度和交付验收
+
+`--sources` 支持公开网页、GitHub 仓库与 Issue、只读远程 MCP 和明确授权的本地 Node 测试。外部访问和测试运行均须提供清单。测试必须额外传 `--allow-tests`，只运行可信代码。旧版开发工作区需重新运行一次 `./ooo setup`。详见[配置、样例和限制](dsh-plugin/PLANNING.md)。
+
+```bash
+./ooo harness plan --mock --strategy adaptive --sources dsh-plugin/examples/sources.json "结合全部来源分析技术选型"
+./ooo harness auto --contract dsh-plugin/examples/answer.json --max-requests 2 "上午入库 19 件，下午入库 24 件。用 JSON 的 total 和 unit 给出总数和单位。"
+```
+
+第一条仅预览。第二条使用真实模型，会产生费用。可用 `--schema` 校验 JSON 结构，或用 `--contract` 核对字段值、数字、逐字引文、命令和篇幅。失败时最多追加一次无工具的修改，重新检查全部约束，仍未通过则不交付。
+
+### 从自然语言生成任务图
+
+`plan` 只生成并校验计划，`auto` 在同一次运行里生成计划、执行并回答。执行时可能产生 API 费用。`--mock` 可离线运行固定 DAG，配合 `--strategy adaptive` 可以离线检查策略选择。
+
+```bash
+./ooo plan "把整理一次读书会拆成准备、现场和复盘任务"
+
+./ooo auto --model deepseek-v4-flash \
+  --file ooo_runtime/core.py --file tests/test_runtime.py \
+  --max-nodes 10 --max-requests 7 --max-output-tokens 8192 \
+  --max-tokens 32768 --timeout-ms 120000 --graph audit.json \
+  "先检查并发取消逻辑。若存在提交竞态，再查测试是否覆盖，并说明证据。"
+```
+
+- `--file` 可重复提供。规划请求只附带任务和文件名，读取工具只能访问清单中的项目文件。执行时选中的文本可能进入模型请求。请先排除机密，控制输入长度。文件与来源合计最多 32 项，每个文件不超过 50 KiB，正文受宿主读取窗口限制。
+- `--strategy adaptive` 是真实运行默认值。对少量且明确要求全部使用的输入，按工具等待、模型推理、额外请求及合并开销估算提前分析是否划算。可用 `--costs` 校准。条件、范围不明或分阶段任务仍由模型生成 DAG。所有授权输入均应允许发送。
+- `--strategy direct` 要求一次读完全部授权输入并汇总，预览不调用模型。`--strategy dag` 强制模型规划。明确的交付契约在两种模式都生效。
+- `--max-repairs 1` 默认允许计划和答案各修复一次，共用总预算。无效 JSON、依赖缺失、字段错位或环可请求重新规划。越权工具、未批准的输入和权限字段直接拒绝。设为 0 同时关闭两类修复。
+- `--max-nodes` 默认 16，计入读取、推理、新增核查与续跑。`--max-requests` 默认是节点上限加一，覆盖初次规划、修复及全部执行调用。默认最多追加 4 项核查，每条链允许续跑两层。
+
+| 预算参数 | 默认值 | 约束 |
+| --- | ---: | --- |
+| `--max-output-tokens` | 8192 | 整个任务的输出额度。每次请求设置生成上限，给已知后续节点预留份额。 |
+| `--max-tokens` | 32768 | 根据服务端已上报的输入、缓存和输出累计判断。单次新输入可能使总量越线，此时停止并报错。 |
+| `--timeout-ms` | 120000 | 首轮规划与执行共享截止时间。到期请求取消。CLI 另外设置 5 秒进程退出余量。 |
+
+输出截断、超额或取消时不会发布半成品。服务端未返回用量时不启动下一次模型调用。计量口径和中止行为取决于模型服务，以上限制无法保证固定的人民币费用。DeepSeek 官方适配器未指定推理档位时，规划和普通资料整理默认关闭额外推理，数值推算和模型规划的 DAG 执行使用低档。其他模型保留宿主默认设置。
+
+- `--graph` 只写新文件，记录初始图、最终依赖、追加关系、耗时和已上报用量，不保存原始工具返回。计划文本、节点名称和路径可能包含任务信息。`--json` 输出逐行事件，`task_graph` 中可取得相同信息，包含 `estimate`、`timings`、`validation`、`strategy`、`routeReason`、`planningRequests`、`limits`、`attempts` 和 `usage`。`lengthCheck` 在可识别字数要求时给出测量值，末段按最后一个非空行计算。成功以 `final` 结束。规划或执行失败时，CLI 在能取得记录的情况下输出 `task_error` 并以非零状态退出。
+- 分开运行 `plan` 和 `auto` 会重新规划。预览文件用于检查，不会自动加载执行。当前仅在新会话首轮规划，后续 `run --session-id` 沿用对话循环。生成图不能执行 shell、改文件或自行授予其他工具权限。
+- 规划和条件判定由模型完成。运行时检查引用、循环、工具和预算，无法保证计划的业务逻辑正确。详见[规划器契约](dsh-plugin/packages/ooo-loop/README.zh.md)。
 
 ### 使用自己的模型
 
@@ -145,7 +200,7 @@ Roadmap（对应调研中的缺口）：
 - [ ] 推测执行：对高可预测后继任务提前派发，验证后 commit / mispredict 后丢弃
 - [ ] read_set / write_set 冲突检测（并发副作用安全）
 - [ ] 取消与 pipeline flush（取消传播、部分结果作废）
-- [ ] 真实 LLM 接入：planner 从自然语言生成 DAG，替代手写场景
+- [ ] Python 原型仍使用手写场景。自然语言规划已在 DSH 的 `plan` 和 `auto` 中实现。
 - [ ] cost-aware 调度：推测预算 vs 关键路径收益的权衡
 - [ ] durable recovery：事件日志 + 状态快照，崩溃后从断点恢复（Temporal 思路）
 

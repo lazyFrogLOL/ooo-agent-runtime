@@ -1,9 +1,12 @@
 # dsh 插件包（OOO loop + mock 实验室）
 
+在已安装的 macOS Harness 0.3.0-rc.2 或 0.3.0-rc.3 上运行 `./ooo harness auto`，见[独立插件试用说明](installed/README.md)。下文的开发环境使用固定版 0.1.6-alpha.1。
+
 这里是两个 dsh 实验包的**快照**，开发在 dsh clone 内进行、定期同步到这里：
 
 - `packages/ooo-loop/` — OOO agent loop（fork 自 `@deepseek-ai/dsh-agent-loop` 0d1f50007f）。
-  新增：`src/scheduler.ts`（事件驱动乱序调度器）、`src/dag.ts`（静态 DAG 驱动路径 +
+  [成本估算、交付校验和慢工具](PLANNING.md)分别在 `src/cost.ts`、`src/answer-check.ts` 和 `src/sources.ts` 实现。`src/planner.ts` 选择直答、提前分析或生成任务图，`src/plan-budget.ts` 统一核算规划、修复和执行的用量，`src/graph-config.ts` 与手写图共用静态校验。
+  `src/scheduler.ts`（事件驱动乱序调度器）、`src/dag.ts`（静态 DAG 驱动路径 +
   spawn 动态发现 + 依赖改道 + 祖先锥上下文注入）、`agent.ts`/`index.ts` 的挂钩。
   fork 的测试套件保留在 `tests/`，并增加 scheduler/DAG/inbox 回归测试。当前行为与限制见[包说明](packages/ooo-loop/README.zh.md)，本轮变更见[正确性加固](../docs/OOO-安全加固.md)。
 - `packages/ooo-mock-lab/` — 确定性验证实验室：脚本化 mock LLM 适配器
@@ -17,6 +20,7 @@
 ```bash
 ./ooo check
 ./ooo demo
+./ooo auto --mock --json --file ooo_runtime/core.py --file tests/test_runtime.py "分析并按需补查"
 ./ooo review --mock --json ooo_runtime/core.py tests/test_runtime.py
 ```
 

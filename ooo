@@ -14,17 +14,25 @@ case "$action" in
   help|-h|--help)
     cat <<'HELP'
 Usage: ./ooo COMMAND
+  harness      Use installed Harness in a temporary profile: ./ooo harness auto --mock "test"
   setup        Prepare a private Harness workspace (Node 24, pnpm 11.7, Git, C++ toolchain)
   build        Refresh plugin sources and build the runtime
   check        Rebuild, run Python / Vitest / bundle / CLI checks without a provider key
   demo         Try the offline mock DAG and resume a session
+  plan         Preview a validated execution graph without running it
+  auto         Plan and run a task, e.g. ./ooo auto --file src/a.ts "Explain this file"
   run          Chat via Harness, e.g. ./ooo run --json "Explain the project"
   review       Review explicit local text files, e.g. ./ooo review src/a.ts src/b.ts
-run and review use your configured provider and may incur charges.
+Model calls including harness plan/auto may incur charges. Use --mock for offline planning.
 Use run --session-id <id> "..." for followups. Default permissions are read-only.
 HELP
     exit ;;
-  setup|build|check|demo|run|review) ;;
+  harness)
+    case "${1:-}" in
+      auto|plan) exec node "$plugin/plan.mjs" --installed - "$@" ;;
+      *) echo 'Usage: ./ooo harness plan|auto [--mock] [--file FILE]... "task"' >&2; exit 2 ;;
+    esac ;;
+  setup|build|check|demo|run|review|plan|auto) ;;
   *) echo "Unknown command: $action. See ./ooo help." >&2; exit 2 ;;
 esac
 node -e 'if (Number(process.versions.node.split(".")[0]) < 24) throw Error("Use Node 24 or later")'
@@ -55,6 +63,9 @@ case "$action" in
     mkdir -p packages/experimental
     cp -R "$plugin/packages/ooo-loop" "$plugin/packages/ooo-mock-lab" packages/experimental/
     if [ "$action" = setup ]; then
+      if ! grep -A15 '^  packages/experimental/ooo-loop:' pnpm-lock.yaml | grep -q 'ipaddr.js:'; then
+        patch -p1 -f < "$plugin/dsh-planner-deps.patch"
+      fi
       pnpm --filter @deepseek-ai/dsh-root --filter '@deepseek-ai/dsh-ooo-loop...' \
         --filter '@deepseek-ai/dsh-agent-loop-testkit...' --filter '@deepseek-ai/dsh-ooo-mock-lab...' \
         --filter '@deepseek-ai/dsh-file-reference-local...' --filter '@deepseek-ai/dsh-subagent-spawn-in-process...' \
@@ -82,12 +93,16 @@ JS
       node "$loop/scripts/smoke.mjs"
       node "$loop/scripts/headless.mjs"
       (cd "$root" && ./ooo review --mock --json ooo_runtime/core.py tests/test_runtime.py)
+      (cd "$root" && node --test dsh-plugin/plan.test.mjs)
     fi ;;
   demo) cd "$host"; node "$loop/scripts/headless.mjs" ;;
-  run|review)
+  run|review|plan|auto)
     export TSX_TSCONFIG_PATH="$host/tsconfig.json"
     export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-read-only}"
     tsx=$(cd "$host" && node --input-type=module -e 'console.log(import.meta.resolve("tsx/esm"))')
+    if [ "$action" = plan ] || [ "$action" = auto ]; then
+      exec node "$plugin/plan.mjs" "$host" "$tsx" "$action" "$@"
+    fi
     if [ "$action" = review ]; then
       exec node "$plugin/review.mjs" "$host" "$tsx" "$@"
     fi

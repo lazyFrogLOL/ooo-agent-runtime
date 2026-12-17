@@ -7,7 +7,46 @@ kind: "package-reference"
 
 [English](README.md) | 中文
 
-这是从 DeepSeek Harness `0d1f50007f` 派生的实验性 `agentLoop` 提供方。应当**替换**而不是同时挂载 `dsh-agent-loop`。不配置 `dag` 时，运行继承的普通对话循环。
+这是从 DeepSeek Harness `0d1f50007f` 派生的实验性 `agentLoop` 提供方。应当**替换**而不是同时挂载 `dsh-agent-loop`。同时省略 `dag` 和 `planner` 时使用普通对话循环。两项不能同时启用。
+
+## 自然语言规划
+
+CLI 入口见[根目录说明](../../../README.md)。插件也可以在宿主配置中启用。以下示例只在用户首轮生成计划，执行器仅接受明确授权的项目内只读输入。
+
+```yaml
+- name: '@deepseek-ai/dsh-ooo-loop'
+  config:
+    agents: []
+    planner:
+      mode: execute
+      tracePath: ./example-trace.json
+      files: [north.txt, south.txt]
+      strategy: adaptive
+      maxRepairs: 1
+      maxOutputTokens: 8192
+      maxTokens: 32768
+      timeoutMs: 120000
+      maxNodes: 10
+      maxRequests: 7
+      maxSpawnDepth: 2
+      maxSpawnedCalls: 4
+```
+
+`strategy: adaptive` 先在本地判断输入范围与任务结构。短文本和明确要求使用全部材料的小任务可直接作答。集成方应通过只读元数据传入 `inputBytes`。文件大小未知、超过 4 个文件或合计超过 16 KiB 时改用 DAG。可指定 `direct` 强制读完全部授权材料，或指定 `dag` 强制生成任务图。路由只是一项启发式优化，不能作为访问控制。
+
+使用 `mode: preview` 时不调用读取工具。直接作答的预览不调用模型。DAG 预览需要模型生成计划，允许一次预算内修复。上例中的文件由宿主绑定到 `F1` 和 `F2`，模型只看到任务和输入清单。工作区及文件访问策略由宿主管理。CLI 校验真实路径，并在读取前复核。插件集成时需为每次运行设置独立的私有 `tracePath`，完整 trace 包含原始结果。CLI 默认清理临时 trace。
+
+模型只生成推理节点，列出 `id`、`name`、`prompt`、`dependsOn` 和全局 `outputNode`。唯一的输出节点必须能接收所有分支结果。运行时为被引用的输入各生成一个 `read` 或 `ooo_source` 节点。额外工具、自由路径、权限字段、重复 ID、环、未知依赖及脱离输出的任务都会使计划在派发前失败。执行失败不会降级到普通对话去重试。
+
+`deferredInputs` 可标记条件输入，不得成为初始依赖。当前执行节点可通过 `ooo_expand` 请求核查，参数仅有 `name`、`prompt` 和已授权的 `inputs` ID。运行时先验证整批请求，按需新增读取和核查节点，再将下游依赖改接到续跑节点。同一文件只读取一次。核查节点本身不能继续委派。无需补查时不会启动对应工作。条件是否满足由模型判定，文件授权应按全部可能读取的内容设置。
+
+`maxRequests` 计入实际的规划、修复、静态推理、动态核查与续跑。结构错误最多重写一次。`maxRepairs: 0` 禁用修复。未知权限、工具或未批准文件直接拒绝。每次扩展都要保留剩余分支的请求额度。若显式条件核查在原计划中没有足够空间，会将已验证的推理指令合并为一步，保留初始文件依赖，为核查和续跑预留位置。仍无法容纳时，在读取前报错。`planning` 与执行时间分开记录。CLI 生成图模式关闭宿主的模型重试，并省略 DeepSeek 额外会话日志和插件清单。
+
+规划、修复和执行共用 `maxOutputTokens` 输出额度、`maxTokens` 已报告总量和 `timeoutMs` 运行时限。规划和修复每次最多 2048 个输出 token。总量含缓存输入，按服务端回报核算，可能因最后一次请求超出。截止时间通过 AbortSignal 传递，宿主工具必须配合退出。失败时可另外指定私有 `failureTracePath` 保存用量与策略，不保存工具正文。详见[CLI 预算说明](../../../README.md)。
+
+执行时对明确指定的中文整篇字数、末段字数做有限检查，每个英文、数字和标点均计为一字符，排除空白、星号和反引号。末段按最后一个非空行近似计算。如果超限且有可用预算，可增加一个无工具的编辑节点。它复用草稿和必要的已读证据，不重复读取材料。不能保证所有自然语言约束均可识别或精简后一定达标，`lengthCheck` 记录实际初稿与精简结果。仅推断出篇幅要求时，强制 `direct` 禁止追加。显式契约适用于所有路由。
+
+新选项 `costs`、`contract`、`sources` 详见[成本调度、交付校验与慢工具](../../PLANNING.md)。小任务可在本地生成含 `early` 节点的两步图。外部工具参数由宿主绑定，模型仅能引用授权编号。
 
 ## 配置 DAG 模式
 

@@ -9,6 +9,7 @@ import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import { afterEach } from 'vitest'
 import type { DagConfig, DagNodeConfig } from '../src/dag.ts'
 import AgentLoop from '../src/index.ts'
+import type { PlannerConfig } from '../src/planner.ts'
 import { MockAdapter } from './mock-adapter.ts'
 
 const close: (() => Promise<void>)[] = []
@@ -24,9 +25,10 @@ export const tool = (id: string, name: string, dependsOn: string[] = [], topic =
   ({ id, kind: 'tool' as const, name: id, tool: name, dependsOn, arguments: { topic } })
 export async function setup(
   nodes: DagNodeConfig[] | undefined,
-  script: (StreamChunk[] | (() => StreamChunk[]))[],
+  script: (StreamChunk[] | (() => StreamChunk[]) | 'hang')[],
   maxTokens?: number,
   dag: Partial<DagConfig> = {},
+  planner?: Partial<PlannerConfig>,
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'ooo-review-test-'))
   close.push(() => rm(dir, { recursive: true, force: true }))
@@ -35,8 +37,10 @@ export async function setup(
   await mountAgentLoopTestDependencies(ctx)
   const adapter = new MockAdapter(script)
   ctx.effect(() => ctx.llm.registerAdapter(['mock'], adapter))
+  const tracePath = join(dir, 'trace.json')
   await ctx.plugin(AgentLoop, {
-    agents: [], ...nodes ? { dag: { tracePath: join(dir, 'trace.json'), nodes, ...dag } } : {},
+    agents: [], ...nodes ? { dag: { tracePath, nodes, ...dag } } : {},
+    ...planner ? { planner: { tracePath, ...planner } } : {},
   })
   const agent = await ctx.agentLoop.create(SessionId('test-review'), {
     provider: 'mock', model: 'mock', ...(maxTokens == null ? {} : { maxTokens }),
@@ -57,5 +61,5 @@ export async function setup(
     agent.followup(input('trigger'))
     await agent.whenIdle()
   }
-  return { ctx, agent, adapter, errors, calls, register, run }
+  return { ctx, agent, adapter, errors, calls, register, run, tracePath }
 }

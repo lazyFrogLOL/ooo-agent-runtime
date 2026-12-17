@@ -1,0 +1,7 @@
+{
+  "requestMs": 800,
+  "reasoningMs": 3200,
+  "mergeMs": 650,
+  "minSavingMs": 400,
+  "maxParallel": 4
+}

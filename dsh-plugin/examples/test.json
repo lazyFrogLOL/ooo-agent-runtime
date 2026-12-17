@@ -1,0 +1,8 @@
+[
+  {
+    "name": "scheduler-load", "kind": "test",
+    "file": "dsh-plugin/examples/scheduler.test.mjs",
+    "modules": ["dsh-plugin/packages/ooo-loop/src/scheduler.ts"],
+    "expectedMs": 11000, "timeoutMs": 60000
+  }
+]

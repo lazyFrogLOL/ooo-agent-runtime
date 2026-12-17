@@ -7,7 +7,23 @@ kind: "package-reference"
 
 English | [中文](README.zh.md)
 
-An experimental replacement for the `agentLoop` provider, forked from DeepSeek Harness `0d1f50007f`. Mount this package **instead of**, not alongside, `dsh-agent-loop`. Without `dag`, the inherited conversational loop runs normally.
+An experimental replacement for the `agentLoop` provider, forked from DeepSeek Harness `0d1f50007f`. Mount this package **instead of**, not alongside, `dsh-agent-loop`. Omit both `dag` and `planner` for ordinary conversation. The two first-turn modes are mutually exclusive.
+
+## Natural-language planning
+
+Use `./ooo plan "task"` to preview, or `./ooo auto --file input.txt "task"` to generate and execute a new graph. A direct preview is local. Other live runs may incur API charges. Use `--mock` for a fixed offline fixture. Separate invocations replan. Add `--json` for a `task_graph` event, or `--graph NEW.json` for a summary without raw tool results. Names and prompts may contain task data.
+
+The plugin accepts `planner: { mode: 'execute', tracePath: 'trace.json', files: ['input.txt'], maxNodes: 16, maxRequests: 17 }`. Use a private, unique trace path per run. Full traces contain raw results. Use `preview` to skip execution. The planner can only reference approved input IDs and reasoning steps. The compiler enforces a single connected acyclic graph and synthesizes read nodes. The model cannot choose tool arguments, grant privileges or change limits.
+
+Conditional inputs belong in `deferredInputs` and cannot be initial dependencies. A worker may use `ooo_expand` to request a leaf check and selected reads. Each batch is validated before dispatch, deduplicates file reads, and reroutes consumers to the resumed parent. A constrained conditional plan can fuse reasoning to reserve room for one check and continuation. The runtime limits calls and nodes, while the model decides whether the condition justifies the read. The entire named file list must be safe to send to your provider.
+
+The default adaptive strategy checks the request and input metadata locally. It can answer in a single call when the task clearly uses all supplied files (at most four and 16 KiB total). Pass `inputBytes` in host integrations. Unknown file sizes, ambiguous input sets and conditional tasks use planning. Choose `--strategy dag` to force planning, or `--strategy direct` to read every approved input and synthesize in one request before validation.
+
+At most one repair may regenerate an invalid proposal. Set `maxRepairs` to 0 to disable it. The scheduler counts planning, repair, checks and continuations against the same request limit, output allowance (`maxOutputTokens`, 8192) and deadline (`timeoutMs`, 120000). Total tokens (`maxTokens`, 32768) include cached inputs and are checked on the provider receipt, so a single call can cross this threshold. Missing usage blocks further calls. A private `failureTracePath` optionally records budget data on failure.
+
+Adaptive direct answers can receive one extra editing node when an explicit Chinese character limit on the full answer or last paragraph is exceeded. The editor sees the draft without rereading inputs. The same budgets apply. Check `lengthCheck` for observed counts. Explicit contracts apply to every route. Set `maxRepairs` to zero to prevent revision. Mandatory failures withhold the answer.
+
+The local cost model can also prepare an early analysis node when its expected overlap pays for another request and merge. Configure `costs`, `contract` and `sources` using the [configuration guide](../../PLANNING.md). Approved HTTPS, GitHub, MCP and trusted Node test sources are bound to immutable IDs. Running trusted tests requires the additional `--allow-tests` flag.
 
 ## Configured DAG mode
 

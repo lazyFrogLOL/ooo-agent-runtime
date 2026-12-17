@@ -33,7 +33,9 @@ import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persis
 import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { ReactLoopAgent } from './agent.ts'
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './constants.ts'
-import { DAG_CONFIG_SCHEMA, type DagConfig } from './dag.ts'
+import { DAG_CONFIG_SCHEMA, type DagConfig } from './graph-config.ts'
+import { registerSources } from './sources.ts'
+import { PLANNER_CONFIG_SCHEMA, type PlannerConfig } from './planner.ts'
 
 /** Fiber states that cannot own or serve a new lifecycle. */
 const INACTIVE_STATES: ReadonlySet<FiberState> = new Set([
@@ -331,6 +333,8 @@ export interface Config {
    * families never mix.
    */
   dag?: unknown
+  /** Optional first-turn natural-language planner, mutually exclusive with dag. */
+  planner?: unknown
   /** Agents created or resumed at plugin startup. */
   agents: (AgentOptions & {
     /** Stable config label used in logs and as the fresh combined-id prefix. */
@@ -345,7 +349,11 @@ export interface Config {
 }
 
 /** Agent-loop configuration after defaults and load-time validation. */
-type ResolvedConfig = Config & { maxParallelToolCalls: number, dag?: DagConfig | undefined }
+type ResolvedConfig = Config & {
+  maxParallelToolCalls: number
+  dag?: DagConfig | undefined
+  planner?: PlannerConfig | undefined
+}
 
 /** Reject self-contained identity conflicts before any configured agent starts. */
 function validateConfiguredAgents(agents: Config['agents']): void {
@@ -375,6 +383,7 @@ export class AgentLoop extends Service implements AgentFactory {
     // The DAG shape is owned by dag.ts's zod schema (see Config.dag); here it
     // only needs to survive schemastery validation untouched.
     dag: z.any(),
+    planner: z.any(),
     agents: z.array(z.object({
       id: z.string().required(),
       sessionId: z.string().min(1),
@@ -396,6 +405,9 @@ export class AgentLoop extends Service implements AgentFactory {
   constructor(ctx: Context, config: Config) {
     super(ctx, 'agentLoop')
 
+    if (config.planner !== undefined && config.dag !== undefined) {
+      throw new Error('choose either planner or dag')
+    }
     const entry: AgentLoopSettings = {
       maxParallelToolCalls: resolveMaxParallelToolCalls(config.maxParallelToolCalls),
     }
@@ -404,6 +416,7 @@ export class AgentLoop extends Service implements AgentFactory {
       ...config,
       // zod owns DAG validation; a bad DAG fails the constructor before any
       // agent or projection is registered.
+      planner: config.planner === undefined ? undefined : PLANNER_CONFIG_SCHEMA.parse(config.planner),
       dag: config.dag === undefined ? undefined : DAG_CONFIG_SCHEMA.parse(config.dag),
       agents: applyLauncherIdentities(config.agents, ctx.get(CONFIGURED_AGENT_IDENTITIES_KEY)),
       // Read through on every scheduler decision: `tool-calls.ts` destructures
@@ -429,6 +442,8 @@ export class AgentLoop extends Service implements AgentFactory {
     validateConfiguredAgents(this.config.agents)
     // Register only after every config validation above has passed, so a
     // rejected constructor leaves no projection unit behind.
+    const planner = this.config.planner
+    if (planner?.sources.length) ctx.effect(() => registerSources(ctx, planner), 'agentLoop.sources()')
     ctx.sessionProjections.register(turnBoundaryProjectionDefinition)
     this.ownership = new FactoryOwnership(ctx.fiber)
     this.runtime = { ctx }
@@ -566,7 +581,7 @@ export class AgentLoop extends Service implements AgentFactory {
     }
     const loopCtx = this.runtime.ctx
     // Captured for the generator below, whose `this` is not the service.
-    const dag = this.config.dag
+    const { dag, planner } = this.config
 
     // Deactivation fuses three owners, each with its own reason: the caller's
     // cancellation signal, the owner fiber's unload, and factory teardown.
@@ -642,7 +657,7 @@ export class AgentLoop extends Service implements AgentFactory {
     let unfollowOwner: () => Promise<void> | void
     try {
       unfollowOwner = ownerCtx.effect(function* () {
-        machine = new ReactLoopAgent(loopCtx, id, options, session, dag)
+        machine = new ReactLoopAgent(loopCtx, id, options, session, dag, planner)
         machineReady.resolve()
         yield machine.scope.rawDispose
         yield () => {

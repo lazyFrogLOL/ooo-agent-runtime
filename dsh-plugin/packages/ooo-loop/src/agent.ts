@@ -19,6 +19,7 @@ import { agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
+  ReasoningEffortId,
   createAssistantMessage,
   errorChain,
   markAgentLoopRequest,
@@ -37,7 +38,9 @@ import { RuntimeContextProjection } from './runtime-context.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
 import { SystemPromptProjection } from './runtime-context.ts'
 import { executeToolCalls } from './tool-calls.ts'
-import { runDagTurn, type DagConfig } from './dag.ts'
+import { runDagTurn, runPlannedTurn, type DagConfig } from './dag.ts'
+import type { PlannerConfig } from './planner.ts'
+import type { RequestLimit } from './plan-budget.ts'
 
 type Phase =
   | { kind: 'idle'; lastTurn: number }
@@ -104,6 +107,7 @@ export class ReactLoopAgent implements Agent {
      * the out-of-order scheduler instead of the conversational step loop.
      */
     private readonly dag?: DagConfig,
+    private readonly planner?: PlannerConfig,
   ) {
     this.requestSurfaceGeneration = session.surface.contentGeneration
     this.dispatch = agentEvents(loopCtx, this)
@@ -299,14 +303,10 @@ export class ReactLoopAgent implements Agent {
     let turnEnds: TurnEndReason | null = null
     let target: InboxTarget = 'next-turn'
     try {
-      // M1b benchmark path: the first turn of a DAG-configured loop executes
-      // the declared task graph out-of-order, then closes the turn without
-      // entering the conversational step loop. The turn boundary events still
-      // come from the shared try/finally, so the session log stays canonical.
-      if (turn === 1 && this.dag !== undefined) {
+      // Only the initial turn owns a graph. Queued and resumed followups use
+      // the normal conversation loop and see just the published answer.
+      if (turn === 1 && (this.dag || this.planner)) {
         signal.throwIfAborted()
-        // The input triggers the configured graph; it is not a planner prompt.
-        // Claim it durably so it cannot be replayed as a later conversational turn.
         const messages = this.inbox.claim('next-turn', turn)
         signal.throwIfAborted()
         if (messages.length === 0) {
@@ -320,25 +320,26 @@ export class ReactLoopAgent implements Agent {
         // A configured graph publishes one step. Provisional reasoning and tool
         // calls stay private until the full graph and its trace have settled.
         const dag = this.dag
-        const publish = dag.outputNode !== undefined
+        const publish = this.planner !== undefined || dag?.outputNode !== undefined
         if (publish) {
           phase.step = 1
           this.session.append('step/start', { turn, step: 1 })
         }
         try {
-          await runDagTurn({
+          const runtime: Parameters<typeof runPlannedTurn>[0] = {
             ctx: this.loopCtx,
-            dag,
             provider: this.options.provider ?? '',
             model: this.options.model ?? '',
             signal,
             maxParallelTools: this.loopCtx.agentLoop.config.maxParallelToolCalls,
-            prepareRequest: () => this.prepareRequest(turn, 1, signal),
+            prepareRequest: (limit, requestSignal) => this.prepareRequest(turn, 1, requestSignal ?? signal, limit),
             sessionId: this.session.id,
             input: messages,
             onAnswer: answer => this.session.append('assistant/message',
               { turn, step: 1, ...answer }, { surfaceOp: 'append' }),
-          })
+          }
+          if (this.planner) await runPlannedTurn(runtime, this.planner)
+          else if (dag) await runDagTurn({ ...runtime, dag })
         } finally {
           if (publish) this.session.append('step/end', { turn, step: 1 })
         }
@@ -562,6 +563,7 @@ export class ReactLoopAgent implements Agent {
     turn: number,
     step: number,
     signal: AbortSignal,
+    limit?: RequestLimit,
   ): Promise<{ config: LlmCallConfig; preparedCall?: PreparedLlmCall }> {
     const { session } = this
 
@@ -587,11 +589,19 @@ export class ReactLoopAgent implements Agent {
           ...maxTokens === undefined ? {} : { maxTokens },
         },
     ))
-    const proposedConfig = await this.dispatch.waterfall(
+    const proposal = await this.dispatch.waterfall(
       'agent/request', { turn, step, signal },
       () => Promise.resolve(seedConfig),
     )
     signal.throwIfAborted()
+    // Bind the cap before prepareCall freezes the provider envelope. Keep
+    // tighter host settings and explicit efforts chosen by middleware.
+    const proposedConfig = !limit ? proposal : {
+      ...proposal,
+      maxTokens: Math.min(proposal.maxTokens ?? limit.maxTokens, limit.maxTokens),
+      ...proposal.provider === 'deepseek-official' && proposal.reasoningEffort === undefined
+        ? { reasoningEffort: ReasoningEffortId(limit.effort) } : {},
+    }
     if (!proposedConfig.provider || !proposedConfig.model) {
       throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or supply both via the agent/request waterfall`)
     }

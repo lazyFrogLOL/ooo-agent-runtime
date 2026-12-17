@@ -1,0 +1,9 @@
+[
+  { "kind": "web", "name": "example", "url": "https://example.com/", "expectedMs": 600 },
+  { "kind": "github", "name": "node", "repo": "nodejs/node", "expectedMs": 900 },
+  {
+    "kind": "mcp", "name": "learn", "url": "https://learn.microsoft.com/api/mcp",
+    "tool": "microsoft_docs_search", "arguments": { "query": "What is Azure Functions?" },
+    "expectedMs": 4500, "timeoutMs": 45000
+  }
+]

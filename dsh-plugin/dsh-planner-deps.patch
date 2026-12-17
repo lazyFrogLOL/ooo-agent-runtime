@@ -1,0 +1,31 @@
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -6225,22 +6225,28 @@
+   packages/experimental/ooo-loop:
+     dependencies:
+       '@deepseek-ai/dsh-brand':
+         specifier: workspace:^
+         version: link:../../util/brand
+       '@deepseek-ai/dsh-util-values':
+         specifier: workspace:^
+         version: link:../../util/values
+       '@deepseek-ai/schemastery':
+         specifier: link:../../../vendor/schemastery
+         version: link:../../../vendor/schemastery
++      ajv:
++        specifier: 8.20.0
++        version: 8.20.0
++      ipaddr.js:
++        specifier: 2.5.0
++        version: 2.5.0
+       zod:
+         specifier: ^4.4.3
+         version: 4.4.3
+     devDependencies:
+       '@deepseek-ai/cordis':
+         specifier: workspace:^
+         version: link:../../../vendor/cordis
+       '@deepseek-ai/dsh-agent':
+         specifier: workspace:^
+         version: link:../../core/agent
+       '@deepseek-ai/dsh-invariants':

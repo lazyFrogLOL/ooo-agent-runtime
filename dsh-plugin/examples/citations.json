@@ -1,0 +1,8 @@
+{
+  "citations": [
+    { "source": "F1", "quote": "Example Domain" },
+    { "source": "F2", "quote": "main" },
+    { "source": "F3", "quote": "Azure Functions" }
+  ],
+  "maxChars": 280
+}

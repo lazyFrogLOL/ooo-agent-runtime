@@ -84,7 +84,7 @@ function lastUserText(options: GenerateOptions): string {
 }
 
 /** Scripted adapter: replays `config.script`, one response per request. */
-class MockAdapter extends LlmAdapter {
+export class MockAdapter extends LlmAdapter {
   private cursor = 0
   private serial = 0
   private readonly consumed = new Set<number>()

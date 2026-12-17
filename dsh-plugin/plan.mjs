@@ -1,0 +1,189 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, statSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { checkedFiles, launchGraph } from './cli-common.mjs'
+
+// A repeatable offline transport fixture. This plan deliberately leaves the
+// second input for discovery during execution. Real runs receive no template.
+function fixture(files) {
+  const plan = {
+    nodes: [
+      { id: 'inspect', name: '分析材料', prompt: '提取可核对的事实', dependsOn: files.length ? ['F1'] : [] },
+      { id: 'answer', name: '汇总结论', prompt: '根据证据回答用户问题', dependsOn: ['inspect'] },
+    ], outputNode: 'answer',
+  }
+  return [
+    { text: JSON.stringify(plan) },
+    { toolCalls: [{ name: 'ooo_expand', arguments: {
+      name: '追加核查', prompt: '独立核对关键事实', inputs: files.length > 1 ? ['F2'] : [],
+    } }] },
+    { text: '核查结果（模拟）' }, { text: '已结合追加核查（模拟）' },
+    { text: '[mock] 已生成并执行任务图，包含一次运行中追加的核查。' },
+    { match: '只分析已就绪的材料', text: '已先处理就绪输入（模拟）' },
+    { match: '结合已提供的材料直接完成用户任务', text: '[mock] 直接回答，已读取全部指定材料。' },
+  ]
+}
+
+function report(trace, mode, mock) {
+  const { planning, graph, budget, makespanMs, spawned } = trace
+  const { startedAt, endedAt, outputNode, nodes, strategy, routeReason, planningRequests, repairReason } = planning
+  // Keep raw file contents, tool results and model responses out of graph exports.
+  return {
+    version: 3, mode, mock, outputNode, strategy, routeReason, planningRequests, repairReason, workerEffort: planning.workerEffort,
+    lengthCheck: planning.lengthCheck, validation: planning.validation, estimate: planning.estimate,
+    timings: trace.traces?.map(({ id, kind, startedAt, settledAt }) => ({
+      id, kind, startMs: startedAt - trace.startedAt, durationMs: settledAt - startedAt,
+    })),
+    deferredInputs: planning.deferredInputs ?? [], fusedTasks: planning.fusedTasks ?? [],
+    nodes: nodes.map(({ id, kind, name, dependsOn, prompt }) => ({ id, kind, name, dependsOn, prompt })),
+    ...graph ? { finalNodes: graph, spawned,
+      finalOutputNode: graph.find(n => !graph.some(other => other.dependsOn.includes(n.id)))?.id } : {},
+    planningMs: endedAt - startedAt, executionMs: makespanMs ?? 0,
+    ...budget,
+  }
+}
+
+function format(graph) {
+  const all = graph.finalNodes ?? graph.nodes
+  const ordered = new Map()
+  while (ordered.size < all.length) {
+    const next = all.filter(n => !ordered.has(n.id) && n.dependsOn.every(id => ordered.has(id)))
+    if (!next.length) throw Error('Invalid graph in execution trace')
+    for (const node of next) ordered.set(node.id, node)
+  }
+  const lines = [...ordered.values()].map(n =>
+    `  ${n.id}  ${n.name}${n.dependsOn.length ? '  ← ' + n.dependsOn.join(', ') : ''}`)
+  if (graph.fusedTasks.length) lines.push('为补查合并任务  ' + graph.fusedTasks.join(', '))
+  if (graph.deferredInputs.length) lines.push('条件输入  ' + graph.deferredInputs.join(', '))
+  if (graph.lengthCheck) {
+    const { original, revised, limit } = graph.lengthCheck
+    const length = revised ?? original
+    lines.push(`篇幅 ${length} / ${limit} 字符${length > limit ? '（仍超限）' : ''}`)
+  }
+  const cost = graph.estimate
+  if (cost?.split) lines.push(`预计一次汇总 ${cost.directMs} ms，提前分析 ${cost.split.splitMs} ms，选择 ${cost.choice}`)
+  if (graph.validation) lines.push(`答案校验 ${graph.validation.passed ? '通过' : '仍有偏差'}，共 ${graph.validation.attempts.length} 次`)
+  if (graph.repairReason) lines.push('已重新规划  ' + graph.repairReason)
+  return [(graph.mock ? '[mock] ' : '') + graph.strategy + '  ' + graph.routeReason, ...lines,
+    '输出节点  ' + (graph.finalOutputNode ?? graph.outputNode)].join('\n')
+}
+
+async function main(host, tsx, action, args) {
+  const installed = host === '--installed'
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    sources: { type: 'string' }, costs: { type: 'string' }, contract: { type: 'string' }, schema: { type: 'string' },
+    'allow-tests': { type: 'boolean' }, 'allow-proxy-dns': { type: 'boolean' },
+    'max-requests': { type: 'string' }, strategy: { type: 'string' },
+    'max-output-tokens': { type: 'string' }, 'max-tokens': { type: 'string' },
+    'max-repairs': { type: 'string' }, 'timeout-ms': { type: 'string' },
+    file: { type: 'string', multiple: true, default: [] },
+    model: { type: 'string' }, graph: { type: 'string' }, 'max-nodes': { type: 'string', default: '16' },
+    help: { type: 'boolean' }, mock: { type: 'boolean' }, json: { type: 'boolean' },
+  } })
+  if (values.help) {
+    console.log(`Usage: ./ooo ${installed ? 'harness ' : ''}${action} [--file FILE]... [--model ID] [--max-nodes N] [--max-requests N] [--graph NEW.json] [--json] [--mock] "task"`)
+    if (installed) console.log('Runs the installed Harness CLI in a temporary profile. No session resume.')
+    console.log('--sources inputs.json adds approved public HTTPS, GitHub, read-only MCP and Node tests (requires --allow-tests).')
+    console.log('--allow-proxy-dns additionally trusts 198.18.0.0/15 from a local DNS proxy. Never use on untrusted networks.')
+    console.log('--costs profile.json sets latency estimates. --contract checks.json or --schema draft07.json validates final output.')
+    console.log('--strategy adaptive|dag|direct. Direct reads ALL supplied inputs. Direct preview uses no model.')
+    console.log('In DAG mode the provider receives the task and file names. Execution sends selected contents.')
+    console.log('--max-requests counts planning, repairs and execution. --max-repairs 0|1 (default 1).')
+    console.log('--max-output-tokens 8192 limits generated tokens across calls. --max-tokens 32768 stops on reported total.')
+    console.log('--timeout-ms 120000 includes planning and execution. --max-nodes counts reads, reasoning and continuations.')
+    console.log('--mock defaults to a fixed local DAG. Use --strategy adaptive to test local routing. --graph saves the graph without raw tool results.')
+    return
+  }
+  if (values.model !== undefined && !/^[a-z0-9][a-z0-9._:/-]*$/i.test(values.model)) throw Error('Invalid model ID')
+  const task = positionals.join(' ').trim()
+  if (!task || task === '-') throw Error(`Provide the task as text. See ./ooo ${action} --help`)
+  const strategy = values.strategy ?? (values.mock ? 'dag' : 'adaptive')
+  if (!['direct', 'dag', 'adaptive'].includes(strategy)) throw Error('Expected --strategy adaptive, direct or dag')
+  function limit(key, fallback, max, min = 1) {
+    const n = values[key] === undefined ? fallback : Number(values[key])
+    if (!Number.isInteger(n) || n < min || n > max || values[key] === '') throw Error(`Expected --${key} from ${min} to ${max}`)
+    return n
+  }
+  const maxNodes = limit('max-nodes', 16, 48)
+  const limits = {
+    maxNodes, maxRequests: limit('max-requests', maxNodes + 1, 49, strategy === 'dag' ? 2 : 1),
+    maxRepairs: limit('max-repairs', 1, 1, 0), timeoutMs: limit('timeout-ms', 120000, 3600000),
+    maxOutputTokens: limit('max-output-tokens', 8192, 1000000), maxTokens: limit('max-tokens', 32768, 10000000),
+  }
+  if (values.graph !== undefined && (!values.graph || existsSync(values.graph))) throw Error('Provide a new graph file path')
+  const files = checkedFiles(values.file, { metadataOnly: true })
+  function readConfig(path) {
+    const [file] = checkedFiles([path])
+    return JSON.parse(readFileSync(file, 'utf8'))
+  }
+  if (values.contract !== undefined && values.schema !== undefined) throw Error('Choose --contract or --schema')
+  const contract = values.schema !== undefined ? { schema: readConfig(values.schema) }
+    : values.contract !== undefined ? readConfig(values.contract) : undefined
+  const costs = values.costs !== undefined ? readConfig(values.costs) : undefined
+  const sources = values.sources !== undefined ? readConfig(values.sources) : []
+  if (!Array.isArray(sources) || files.length + sources.length > 32) throw Error('Expected at most 32 inputs')
+  if (values.mock && action === 'auto' && sources.some(s => s.kind !== 'test')) throw Error('Mock execution cannot call remote sources')
+  if (sources.some(s => s.kind === 'test') && !values['allow-tests']) throw Error('Trusted Node tests require --allow-tests')
+  const extensions = { contract, costs, sources, allowTests: !!values['allow-tests'], allowProxyDns: !!values['allow-proxy-dns'] }
+  const workspace = process.cwd()
+  const mode = action === 'plan' ? 'preview' : 'execute'
+  const dir = mkdtempSync(join(tmpdir(), 'ooo-plan-'))
+  try {
+    const tracePath = join(dir, 'trace.json')
+    const failureTracePath = join(dir, 'failed.json')
+    const inputBytes = files.reduce((size, file) => size + statSync(file).size, 0)
+    const launch = installed ? (await import('./installed/launch.mjs')).launchInstalled : launchGraph
+    const child = await launch({
+      host, tsx, dir, task, model: values.model, json: true, capture: true,
+      settings: { agents: [], planner: { mode, files, inputBytes, strategy, ...limits, ...extensions, tracePath, failureTracePath, workspace } },
+      script: values.mock ? fixture([...files, ...sources]) : undefined,
+    })
+    if (child.error) throw child.error
+    if (child.status !== 0) {
+      if (existsSync(failureTracePath)) {
+        const { strategy, routeReason, estimate, validation, attemptedInputs, lengthCheck, elapsedMs, budget } = JSON.parse(readFileSync(failureTracePath, 'utf8'))
+        if (values.json) console.log(JSON.stringify({ type: 'task_error', strategy, routeReason, estimate, validation, attemptedInputs, lengthCheck, elapsedMs, ...budget }))
+        console.error(`失败前模型请求 ${budget.usage.requests} 次，已上报 ${budget.usage.reported} 次，输入 ${budget.usage.inputTokens} / 输出 ${budget.usage.outputTokens} tokens`)
+      }
+      if (child.stdout) {
+        for (const line of child.stdout.trim().split('\n')) {
+          const event = JSON.parse(line)
+          if (event.phase === 'turn_end' && event.reason?.kind === 'error') console.error(event.reason.error.message)
+        }
+      }
+      process.exitCode = child.status ?? 1
+      return
+    }
+    const events = child.stdout.trim().split('\n').map(line => JSON.parse(line))
+    const last = events.at(-1)
+    if (last?.type !== 'final' || !last.text?.trim()) throw Error('Missing final answer')
+    const graph = report(JSON.parse(readFileSync(tracePath, 'utf8')), mode, !!values.mock)
+    if (values.graph) writeFileSync(values.graph, JSON.stringify(graph, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+    if (values.json) {
+      for (const event of events.slice(0, -1)) {
+        if (event.type !== 'thinking') console.log(JSON.stringify(event))
+      }
+      console.log(JSON.stringify({ type: 'task_graph', ...graph }))
+      console.log(JSON.stringify(last))
+    } else {
+      if (mode === 'preview') console.log(format(graph))
+      else {
+        console.error(format(graph))
+        console.log(last.text)
+      }
+      const usage = graph.usage
+      console.error(`模型请求 ${usage.requests} 次，已上报 ${usage.reported} 次，输入 ${usage.inputTokens} / 输出 ${usage.outputTokens} tokens`)
+      if (!values.mock && !installed) console.error('会话 ' + events.find(event => event.type === 'session')?.sessionId)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+try {
+  await main(...process.argv.slice(2, 5), process.argv.slice(5))
+} catch (error) {
+  console.error('ooo:', error.message)
+  process.exitCode = 1
+}

@@ -1,5 +1,5 @@
 /**
- * Static-DAG benchmark driver (M1b).
+ * Execute a trusted static graph or a validated model-generated plan.
  *
  * A second execution path for {@link ReactLoopAgent}: when the plugin config
  * carries a `dag`, the first turn executes that declared task graph through
@@ -18,51 +18,27 @@
  * @module dsh-ooo-loop/dag
  */
 
-import { writeFile } from 'node:fs/promises'
+import { realpath, stat, writeFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEventMap } from '@deepseek-ai/dsh-session'
 import {
   assembleAssistantStream, AssistantStreamAccumulator, createAssistantMessage, createUserMessage,
-  ToolCallId, type GenerateOptions, type LlmCallConfig, type PreparedLlmCall, type TokenUsage,
+  type GenerateOptions, type LlmCallConfig, type PreparedLlmCall, type TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import { TOOL_ABORTED_BEFORE_DISPATCH, TOOL_RUNTIME_SCHEDULER, type ToolExecutionInput, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import { runToolNode, toolMode, visibleTools } from './dag-tools.ts'
 import { z } from 'zod'
 import { runOutOfOrder, TaskGraph, type NodeTrace, type OooNode } from './scheduler.ts'
+import { answerChecker, type Validation } from './answer-check.ts'
+import { PlanBudget, type RequestLimit } from './plan-budget.ts'
+import { validatePlan, type DagConfig, type DagNodeConfig } from './graph-config.ts'
+import {
+  chooseStrategy, compilePlan, directPlan, RepairablePlanError, expansionTool, expandSubtasks,
+  lengthConstraint, measuredLength, plannerInstructions, workerEffort, workerInstructions,
+  type PlannerConfig, type PlanningRecord,
+} from './planner.ts'
 
-const dagNodeSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  kind: z.enum(['reason', 'tool']),
-  /** kind=tool: registered tool name to invoke. */
-  tool: z.string().min(1).optional(),
-  /** Only pure input tools may be used for dynamic queries. */
-  effect: z.enum(['pure', 'idempotent', 'irreversible']).optional(),
-  /** Unique business key for a statically planned effect. */
-  operationId: z.string().min(1).optional(),
-  /** A restriction on this node's eligible ancestors. An empty list disables calls. */
-  spawnTools: z.array(z.string().min(1)).optional(),
-  /** Include the triggering user messages in this reasoning branch. */
-  useInput: z.boolean().optional(),
-  /** kind=tool: parsed tool arguments. */
-  arguments: z.record(z.string(), z.unknown()).default({}),
-  /** kind=reason: instruction text; dependency results are appended as context. */
-  prompt: z.string().optional(),
-  dependsOn: z.array(z.string().min(1)).default([]),
-})
-
-/** Schema of the plugin config's `dag` section. */
-export const DAG_CONFIG_SCHEMA = z.object({
-  /** Only this terminal reasoning result enters the durable conversation. */
-  outputNode: z.string().min(1).optional(),
-  /** Path of the trace JSON written when the DAG settles. */
-  tracePath: z.string().min(1),
-  nodes: z.array(dagNodeSchema).min(1),
-  maxSpawnDepth: z.number().int().nonnegative().optional(),
-  maxSpawnedCalls: z.number().int().nonnegative().optional(),
-})
-
-export type DagNodeConfig = z.infer<typeof dagNodeSchema>
-export type DagConfig = z.infer<typeof DAG_CONFIG_SCHEMA>
+export { DAG_CONFIG_SCHEMA, type DagNodeConfig, type DagConfig } from './graph-config.ts'
 
 /** A tool call a REASON node's model emitted mid-DAG — a spawn request. */
 export interface SpawnedCall {
@@ -96,6 +72,10 @@ export interface DagTraceFile {
   readonly results: Record<string, string>
   /** Missing entries mean the provider did not report usage for this request. */
   readonly usageByNode: Record<string, TokenUsage>
+  /** Generated graphs retain the accepted plan and the actual final dependencies. */
+  readonly budget?: ReturnType<PlanBudget['snapshot']>
+  readonly planning?: PlanningRecord
+  readonly graph?: Pick<DagNodeConfig, 'id' | 'kind' | 'name' | 'dependsOn'>[]
 }
 
 type DagAnswer = Omit<SessionEventMap['assistant/message'], 'turn' | 'step'>
@@ -105,113 +85,6 @@ interface Dependency {
   name: string
   result: string
   call?: { id: string; name: string; arguments: DagNodeConfig['arguments'] }
-}
-
-/** Static graphs cannot refer to future model choices. Check before the first tool starts. */
-function validatePlan({ nodes, outputNode }: DagConfig): Map<string, DagNodeConfig> {
-  const byId = new Map<string, DagNodeConfig>()
-  const operations = new Set<string>()
-  const edges = new Map<string, string[]>()
-  const missing = new Map<string, number>()
-  const ready: string[] = []
-  for (const node of nodes) {
-    if (byId.has(node.id)) throw new Error(`duplicate node id: ${node.id}`)
-    byId.set(node.id, node)
-    if (node.kind === 'tool' && !node.tool) throw new Error(`dag node "${node.id}": kind=tool requires 'tool'`)
-    if (node.kind === 'reason' && (node.operationId !== undefined || node.effect !== undefined)) {
-      throw new Error(`dag node "${node.id}": only tools can declare effects`)
-    }
-    if (node.operationId !== undefined) {
-      if (operations.has(node.operationId)) throw new Error(`duplicate operation id: ${node.operationId}`)
-      operations.add(node.operationId)
-    }
-    if (node.dependsOn.length === 0) ready.push(node.id)
-    missing.set(node.id, node.dependsOn.length)
-    for (const dep of node.dependsOn) {
-      const children = edges.get(dep) ?? []
-      children.push(node.id)
-      edges.set(dep, children)
-    }
-  }
-  if (outputNode !== undefined && (byId.get(outputNode)?.kind !== 'reason' || edges.has(outputNode))) {
-    throw new Error('outputNode must name a terminal REASON node')
-  }
-  for (const dep of edges.keys()) {
-    if (!byId.has(dep)) throw new Error(`unknown DAG dependency: ${dep}`)
-  }
-  for (const id of ready) {
-    for (const child of edges.get(id) ?? []) {
-      const count = missing.get(child)
-      if (count === undefined) throw new Error('unregistered child')
-      const left = count - 1
-      missing.set(child, left)
-      if (left === 0) ready.push(child)
-    }
-  }
-  if (ready.length !== nodes.length) throw new Error('cycle in configured DAG')
-  return byId
-}
-
-/** Build the same explicit tool input for admission classification and execution. */
-function toolInput(ctx: Context, config: DagNodeConfig, signal: AbortSignal): ToolExecutionInput {
-  if (config.tool === undefined) throw new Error(`dag node "${config.id}": kind=tool requires 'tool'`)
-  return {
-    callId: ToolCallId(config.operationId === undefined ? `ooo-${config.id}` : `ooo:op:${config.operationId}`),
-    name: config.tool,
-    arguments: config.arguments,
-    agent: ctx.agents.requireInitiator(),
-    signal,
-  }
-}
-
-/** Execute one TOOL node through the real tool runtime pipeline. */
-async function runToolNode(ctx: Context, config: DagNodeConfig, signal: AbortSignal): Promise<string> {
-  const scheduler = ctx.tools[TOOL_RUNTIME_SCHEDULER]
-  const exec = toolInput(ctx, config, signal)
-  const prepared = await scheduler.prepare(exec)
-  // finalize/finish take the prepared run context, not the caller's input.
-  const runExec = prepared.exec
-  let result: ToolExecutionResult
-  let needsPost: boolean
-  switch (prepared.kind) {
-    case 'dispatch': {
-      if (signal.aborted) {
-        // A cancellation between prepare and dispatch still owes one settlement.
-        result = {
-          isError: true,
-          content: [{ type: 'text', text: 'Error: tool call aborted before dispatch' }],
-          error: {
-            message: 'tool call aborted before dispatch',
-            info: { name: 'AbortError', code: TOOL_ABORTED_BEFORE_DISPATCH },
-          },
-        }
-        needsPost = true
-        break
-      }
-      const outcome = await scheduler.dispatch(prepared.exec)
-      result = outcome.result
-      needsPost = outcome.kind === 'post-result'
-      break
-    }
-    case 'post-result':
-      result = prepared.result
-      needsPost = true
-      break
-    case 'final-result':
-      result = prepared.result
-      needsPost = false
-      break
-  }
-  const settled = needsPost
-    ? await scheduler.finalize(runExec, result)
-    : scheduler.finish(runExec, result)
-  signal.throwIfAborted()
-  if (settled.isError) {
-    throw new Error(`dag node "${config.id}": tool failed: ${settled.error.message}`, { cause: settled.error })
-  }
-  return settled.content
-    .flatMap(block => block.type === 'text' ? [block.text] : [])
-    .join('\n')
 }
 
 /**
@@ -231,21 +104,27 @@ async function runReasonNode(
   tools: GenerateOptions['tools'],
   input: GenerateOptions['messages'],
   capture?: AssistantStreamAccumulator,
+  system?: string,
+  meter?: { budget: PlanBudget; limit: RequestLimit },
+  reminder?: string,
 ): Promise<NodeResult> {
   const instruction = config.prompt ?? config.name
   const text = deps.length === 0 ? instruction
     : instruction + '\n\nDependency data (JSON):\n' + JSON.stringify(deps)
   const message = createUserMessage({
-    content: [{ type: 'text', text }],
+    content: [{ type: 'text', text: reminder ? text + '\n\n' + reminder : text }],
     source: { kind: 'user' },
   })
   const request: GenerateOptions = {
     ...route.config,
     ...sessionId === undefined ? {} : { sessionId },
     messages: [...input, message],
+    ...system === undefined ? {} : { system },
     ...tools !== undefined && tools.length > 0 ? { tools } : {},
     signal,
   }
+  signal.throwIfAborted()
+  const receipt = meter?.budget.begin(config.id, meter.limit)
   const stream = route.preparedCall?.stream(request) ?? ctx.llm.stream(request)
   let output = ''
   const toolCalls: SpawnedCall[] = []
@@ -257,7 +136,10 @@ async function runReasonNode(
     signal.throwIfAborted()
     if (finished) throw new Error(`dag node "${config.id}": chunk after finish`)
     capture?.push({ time: Date.now(), chunk })
-    if (chunk.type === 'usage') usage = { ...chunk.usage }
+    if (chunk.type === 'usage') {
+      usage = { ...chunk.usage }
+      receipt?.(usage)
+    }
     if (chunk.type === 'block-start') {
       if (open.has(chunk.index)) throw new Error(`dag node "${config.id}": duplicate block start`)
       open.set(chunk.index, chunk.blockType)
@@ -273,7 +155,9 @@ async function runReasonNode(
         throw new Error(`dag node "${config.id}": incomplete model finish (${chunk.reason.kind})`)
       }
       if (chunk.reason.kind !== 'stop' && chunk.reason.kind !== 'tool-calls') {
-        throw new Error(`dag node "${config.id}": unsuccessful model finish (${chunk.reason.kind})`, { cause: chunk.reason })
+        const detail = chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted'
+          ? ` [${chunk.reason.failure.code}] ${chunk.reason.failure.message}` : ''
+        throw new Error(`dag node "${config.id}": unsuccessful model finish (${chunk.reason.kind})${detail}`)
       }
       finished = true
     }
@@ -296,6 +180,167 @@ async function runReasonNode(
   return { text: output, ...toolCalls.length > 0 ? { toolCalls } : {}, ...usage ? { usage } : {} }
 }
 
+interface DagRuntime {
+  ctx: Context
+  provider: string
+  model: string
+  signal: AbortSignal
+  /** Host tool concurrency limit; defaults to the scheduler limit for direct callers. */
+  maxParallelTools?: number
+  prepareRequest?: (limit?: RequestLimit, signal?: AbortSignal) => Promise<{ config: LlmCallConfig; preparedCall?: PreparedLlmCall }>
+  sessionId?: GenerateOptions['sessionId']
+  input?: GenerateOptions['messages']
+  onAnswer?: (answer: DagAnswer) => void
+}
+
+function capturedAnswer(capture: AssistantStreamAccumulator, route: LlmCallConfig): DagAnswer {
+  const stream = [...capture.snapshot()]
+  const assembled = assembleAssistantStream(stream)
+  const message = createAssistantMessage({
+    content: assembled.blocks(),
+    source: {
+      provider: route.provider, model: route.model,
+      ...assembled.replayState !== undefined ? { replayState: assembled.replayState } : {},
+    },
+  })
+  return { message, stream, ...assembled.usage === undefined ? {} : { usage: assembled.usage } }
+}
+
+function requireInputs(ctx: Context, nodes: DagNodeConfig[]): void {
+  for (const node of nodes) {
+    if (node.kind === 'tool' && !visibleTools(ctx).some(tool => tool.name === node.tool)) {
+      throw new Error('planner requires a visible ' + String(node.tool) + ' tool for the selected inputs')
+    }
+  }
+}
+
+type GeneratedPlan = ReturnType<typeof compilePlan>
+type PlannedRun = {
+  config: PlannerConfig
+  planning: PlanningRecord
+  budget: PlanBudget
+  attemptedInputs: string[]
+  checker: ReturnType<typeof answerChecker>
+  length: ReturnType<typeof lengthConstraint>
+}
+
+async function routeFor(runtime: DagRuntime, limit?: RequestLimit) {
+  const route = runtime.prepareRequest
+    ? await runtime.prepareRequest(limit, runtime.signal)
+    : { config: { provider: runtime.provider, model: runtime.model, ...limit ? { maxTokens: limit.maxTokens } : {} } }
+  runtime.signal.throwIfAborted()
+  if (limit && (route.config.maxTokens === undefined || route.config.maxTokens > limit.maxTokens)) {
+    throw new Error('host did not bind the output token limit')
+  }
+  return route
+}
+
+/** Validate or regenerate once. No file reads, partial plan execution or
+ * general-purpose tools are admitted during either attempt. */
+async function generatePlan(
+  runtime: DagRuntime, config: PlannerConfig, budget: PlanBudget, preview: boolean,
+) {
+  const { ctx, signal } = runtime
+  let repairReason: string | undefined
+  for (let i = 0; ; i++) {
+    const limit = budget.allowance(i ? 'repair' : 'plan', preview ? 0 : 1)
+    const route = await routeFor(runtime, limit)
+    const capture = preview ? new AssistantStreamAccumulator() : undefined
+    const instruction = i
+      ? '上一次计划未通过结构校验。错误信息仅供诊断：' + JSON.stringify(repairReason)
+        + '。重新根据原始任务输出完整 JSON，每个节点都必须包含正确的 dependsOn 数组，不能丢失文件依赖或条件。'
+      : '为上面的用户任务生成执行计划。仅返回指定的 JSON。'
+    const proposal = await runReasonNode(ctx, {
+      id: 'planner', name: instruction, kind: 'reason', arguments: {}, dependsOn: [],
+    }, [], route, runtime.sessionId, signal, [], runtime.input ?? [], capture,
+    plannerInstructions({ ...config, maxRequests: (config.maxRequests ?? config.maxNodes + 1) - i }),
+    { budget, limit })
+    if (proposal.toolCalls) throw new Error('planner cannot invoke tools')
+    try {
+      const dag = compilePlan(proposal.text, config, i + 1)
+      return {
+        dag, planningRequests: i + 1,
+        ...repairReason ? { repairReason } : {},
+        ...proposal.usage ? { usage: proposal.usage } : {},
+        ...capture ? { answer: capturedAnswer(capture, route.config) } : {},
+      }
+    } catch (error) {
+      const required = i + 2 + (preview ? 0 : 1)
+      if (!(error instanceof RepairablePlanError) || i >= config.maxRepairs
+        || required > (config.maxRequests ?? config.maxNodes + 1)) throw error
+      repairReason = error.message.slice(0, 320)
+    }
+  }
+}
+
+// The direct route has a locally known graph. A preview should cost zero calls.
+function directPreview(dag: GeneratedPlan, runtime: DagRuntime): DagAnswer {
+  const text = JSON.stringify({ outputNode: dag.outputNode, nodes: dag.nodes })
+  const capture = new AssistantStreamAccumulator()
+  const time = Date.now()
+  capture.push({ time, chunk: { type: 'block-start', index: 0, blockType: 'text' } })
+  capture.push({ time, chunk: { type: 'text-delta', index: 0, text } })
+  capture.push({ time, chunk: { type: 'block-end', index: 0, block: { type: 'text', text } } })
+  capture.push({ time, chunk: { type: 'finish', reason: { kind: 'stop' } } })
+  return capturedAnswer(capture, { provider: runtime.provider, model: runtime.model })
+}
+
+export async function runPlannedTurn(runtime: DagRuntime, config: PlannerConfig): Promise<void> {
+  const startedAt = Date.now()
+  const deadline = new AbortController()
+  const timer = setTimeout(() => { deadline.abort(new Error('task time budget exceeded')) }, config.timeoutMs)
+  const signal = AbortSignal.any([runtime.signal, deadline.signal])
+  const bounded = { ...runtime, signal }
+  const request = (runtime.input ?? []).flatMap(m => m.role === 'user'
+    ? m.content.flatMap(b => b.type === 'text' ? [b.text] : []) : []).join('\n')
+  const decision = chooseStrategy(config, request, runtime.maxParallelTools)
+  const effort = workerEffort(decision.estimate.choice === 'planner' ? 'dag' : 'direct', request)
+  const budget = new PlanBudget(config, effort)
+  let validation: Validation | undefined
+  const attemptedInputs: string[] = []
+  let record: PlanningRecord | undefined
+  try {
+    signal.throwIfAborted()
+    const preview = config.mode === 'preview'
+    const checker = answerChecker(config, request)
+    validation = checker.validation
+    const { choice, split } = decision.estimate
+    const generated = choice !== 'planner'
+      ? { dag: directPlan(config, choice === 'split' ? split?.early : []) as GeneratedPlan, planningRequests: 0 }
+      : await generatePlan(bounded, config, budget, preview)
+    const { dag, answer, ...meta } = generated
+    requireInputs(runtime.ctx, dag.nodes)
+    const planning: PlanningRecord = {
+      startedAt, endedAt: Date.now(), workerEffort: effort, ...decision, ...meta, outputNode: dag.outputNode, nodes: dag.nodes,
+      ...dag.fusedTasks ? { fusedTasks: dag.fusedTasks } : {},
+      ...dag.deferredInputs ? { deferredInputs: dag.deferredInputs } : {},
+    }
+    record = planning
+    signal.throwIfAborted()
+    if (preview) {
+      await writeFile(config.tracePath, JSON.stringify({ planning, budget: budget.snapshot() }), { mode: 0o600 })
+      signal.throwIfAborted()
+      runtime.onAnswer?.(answer ?? directPreview(dag, bounded))
+      return
+    }
+    // Reject plans without enough remaining budget before opening any inputs.
+    budget.allowance('reason', dag.nodes.filter(n => n.kind === 'reason').length - 1)
+    const length = lengthConstraint(request)
+    await executeDag({ ...bounded, dag, maxParallelTools: decision.estimate.parallel },
+      { config, planning, budget, length, checker, attemptedInputs })
+  } catch (error) {
+    if (config.failureTracePath) {
+      const summary = { ...decision, validation, attemptedInputs, lengthCheck: record?.lengthCheck,
+        elapsedMs: Date.now() - startedAt, budget: budget.snapshot() }
+      await writeFile(config.failureTracePath, JSON.stringify(summary), { mode: 0o600 }).catch(() => {})
+    }
+    if (deadline.signal.aborted && !runtime.signal.aborted) throw new Error('task time budget exceeded')
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Run the configured DAG to completion and write its trace file.
  * Resolves with the trace on success; rejects on the first node failure
@@ -307,19 +352,14 @@ async function runReasonNode(
  * are rerouted onto the continuation, so downstream work never starts from
  * a provisional result.
  */
-export async function runDagTurn(options: {
-  ctx: Context
-  dag: DagConfig
-  provider: string
-  model: string
-  signal: AbortSignal
-  /** Host tool concurrency limit; defaults to the scheduler limit for direct callers. */
-  maxParallelTools?: number
-  prepareRequest?: () => Promise<{ config: LlmCallConfig; preparedCall?: PreparedLlmCall }>
-  sessionId?: GenerateOptions['sessionId']
-  input?: GenerateOptions['messages']
-  onAnswer?: (answer: DagAnswer) => void
-}): Promise<DagTraceFile> {
+export function runDagTurn(options: DagRuntime & { dag: DagConfig }): Promise<DagTraceFile> {
+  return executeDag(options)
+}
+
+async function executeDag(
+  options: DagRuntime & { dag: DagConfig },
+  planned?: PlannedRun,
+): Promise<DagTraceFile> {
   const { ctx, dag, signal } = options
   signal.throwIfAborted()
   const configById = validatePlan(dag)
@@ -344,6 +384,13 @@ export async function runDagTurn(options: {
   const original = new Map<string, DagNodeConfig>()
   const maxDepth = dag.maxSpawnDepth ?? 8
   const maxCalls = dag.maxSpawnedCalls ?? 64
+  // Reserve the initial graph's requests now so early expansions cannot spend
+  // the budget required to run a later branch or publish the final answer.
+  let pendingReasons = dag.nodes.filter(node => node.kind === 'reason').length
+  let spareRequests = planned
+    ? (planned.config.maxRequests ?? planned.config.maxNodes + 1)
+      - planned.planning.planningRequests - pendingReasons
+    : 0
 
   const resolveConfig = (id: string): DagNodeConfig => {
     const config = configById.get(id) ?? spawnedConfigs.get(id)
@@ -351,11 +398,72 @@ export async function runDagTurn(options: {
     return config
   }
 
+  // A provisional answer never crosses the session boundary before checks.
+  // A correction is a real terminal node, with no tools and no further edits.
+  let revisionId: string | undefined
+  let includeEvidence = false
+  const evidenceFor = (id: string) => new Map(ancestorCone(id)
+    .filter(key => resolveConfig(key).kind === 'tool').map(key => [key, resultOf(key).text]))
+  function revise(parent: DagNodeConfig, result: NodeResult): OooNode<NodeResult>[] {
+    const root = original.get(parent.id) ?? parent
+    if (!planned || root.id !== dag.outputNode) return []
+    const { config, budget, length, checker, planning } = planned
+    let tooLong: boolean | undefined
+    let shorten = ''
+    if (length?.scope) {
+      const { scope, limit } = length
+      const size = measuredLength(result.text, scope)
+      if (planning.lengthCheck) planning.lengthCheck.revised = size
+      else planning.lengthCheck = { scope, limit, original: size }
+      tooLong = size > limit
+      const target = Math.max(1, Math.floor(limit * 0.45))
+      shorten = scope === 'whole'
+        ? `草稿有 ${size} 字符。将全文压缩至约 ${target} 个字符，最多 ${limit} 字符。不写标题、示例或代码块。删去不必要的命令和路径，不重复同一命令。保留所有版本号、关键命令及参数、限制、付费边界和出处，按原任务逐项检查，用紧凑短句，出处合并为一行。`
+        : `完整返回草稿，只改末段。末段约 ${target} 字符，最多 ${limit} 字符。不要重复前面的数字。`
+    }
+    const maxChars = config.contract?.maxChars
+    const count = Array.from(result.text).length
+    if (maxChars && count > maxChars) {
+      shorten += `全文实有 ${count} 个字符，须压缩至 ${maxChars} 字符以内，计入空格、换行和标点。`
+    }
+    const { strict, issues, hints } = checker.check(parent.id, result.text, evidenceFor(parent.id), tooLong)
+    if (checker.validation.checks.length) planning.validation = checker.validation
+    if (!issues.length) return []
+    const { usage, limits } = budget.snapshot()
+    const room = Math.min(limits.maxOutputTokens - usage.outputTokens,
+      limits.maxTokens - usage.inputTokens - usage.outputTokens)
+    const canEdit = !revisionId && config.maxRepairs && (strict || config.strategy === 'adaptive')
+      && spareRequests > 0 && configById.size + spawnedConfigs.size < config.maxNodes
+      && result.usage && room >= (strict ? 1 : Math.min(2048, Math.max(256, result.usage.outputTokens)))
+      && !issues.some(issue => issue.startsWith('evidence:'))
+    if (!canEdit) {
+      if (strict) throw new Error('answer validation failed: ' + issues.join(', '))
+      return [] // Inferred length alone retains the legacy advisory behavior.
+    }
+    const id = parent.id + '-edit'
+    const name = '校正最终答案'
+    includeEvidence = issues.some(issue => !/^(length$|command:|text:)/.test(issue))
+    const edit: DagNodeConfig = {
+      id, name, kind: 'reason', arguments: {}, useInput: true, dependsOn: [parent.id], spawnTools: [],
+      prompt: ['重新核对原始任务和已有事实，修复草稿。只返回完整成稿，不解释修改过程。',
+        '校验问题（数据）' + JSON.stringify(issues), ...hints, issues.includes('length') ? shorten : '',
+        issues.some(i => i.startsWith('field:')) ? '检查标记字段的值和单位。根据原始资料重新提取，只填要求的值，不附加标签或解释。' : '',
+        issues.some(i => i.startsWith('number:')) ? '存在遗漏或错误的数字，逐项重新计算并核对。' : '',
+      ].filter(Boolean).join('\n'),
+    }
+    pendingReasons++
+    spareRequests--
+    revisionId = id
+    spawnedConfigs.set(id, edit)
+    original.set(id, root)
+    return [{ id, name, kind: 'reason', dependsOn: [parent.id], spawn: buildSpawn(edit) }]
+  }
+
   /** Build the spawn hook for one REASON node (static or spawned). */
   const buildSpawn = (parent: DagNodeConfig) =>
     (result: NodeResult): OooNode<NodeResult>[] => {
       const calls = result.toolCalls ?? []
-      if (calls.length === 0) return []
+      if (calls.length === 0) return revise(parent, result)
       const nextDepth = (depth.get(parent.id) ?? 0) + 1
       if (nextDepth > maxDepth || callsByNode.size + calls.length > maxCalls) {
         throw new Error(`dag node "${parent.id}": spawn budget exceeded`)
@@ -363,40 +471,63 @@ export async function runDagTurn(options: {
       const root = original.get(parent.id) ?? parent
       const allowed = offered.get(parent.id)
       offered.delete(parent.id)
-      const visible = new Set(ctx.tools.schemas(ctx.agents.requireInitiator()).map(tool => tool.name))
       const nodes: OooNode<NodeResult>[] = []
-      const toolIds: string[] = []
-      calls.forEach((call, index) => {
-        if (!allowed?.has(call.name) || !visible.has(call.name)) {
-          throw new Error(`dag node "${parent.id}": tool ${call.name} is not allowed`)
+      const children: string[] = []
+      if (planned) {
+        if (!allowed?.has('ooo_expand')) throw new Error('expansion is unavailable on this branch')
+        if (calls.length + 1 > spareRequests) throw new Error('expansion exceeds request budget')
+        const { reads, tasks } = expandSubtasks(planned.config, parent.id, calls,
+          id => configById.has(id) || spawnedConfigs.has(id), configById.size + spawnedConfigs.size)
+        spareRequests -= calls.length + 1
+        pendingReasons += calls.length + 1
+        requireInputs(ctx, reads)
+        for (const config of reads) {
+          spawnedConfigs.set(config.id, config)
+          nodes.push({ id: config.id, kind: 'tool', name: config.name, effect: 'pure', dependsOn: [] })
         }
-        const id = `${parent.id}-call-${index}`
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(call.arguments)
-        } catch (error) {
-          throw new Error(`dag node "${parent.id}": invalid arguments for ${call.name}`, { cause: error })
+        // Checks are leaf reasoning tasks. Only the resumed parent may expand again.
+        for (const [index, config] of tasks.entries()) {
+          const call = calls[index]
+          if (!call) throw new Error('missing expansion request')
+          spawnedConfigs.set(config.id, config)
+          callsByNode.set(config.id, call)
+          children.push(config.id)
+          nodes.push({ id: config.id, kind: 'reason', name: config.name, dependsOn: [...config.dependsOn] })
         }
-        const validated = z.record(z.string(), z.unknown()).safeParse(parsed)
-        if (!validated.success) {
-          throw new Error(`dag node "${parent.id}": arguments for ${call.name} must be an object`)
-        }
-        const args = validated.data
-        const config: DagNodeConfig = {
-          id,
-          name: `${parent.name}→${call.name}`,
-          kind: 'tool',
-          tool: call.name,
-          arguments: args,
-          effect: 'pure',
-          dependsOn: [parent.id],
-        }
-        if (configById.has(id) || spawnedConfigs.has(id)) throw new Error(`duplicate spawned node id: ${id}`)
-        spawnedConfigs.set(id, config)
-        callsByNode.set(id, call)
-        toolIds.push(id)
-        nodes.push({ id, name: config.name, kind: 'tool', dependsOn: [parent.id] })
-      })
+      } else {
+        const visible = new Set(visibleTools(ctx).map(tool => tool.name))
+        calls.forEach((call, index) => {
+          if (!allowed?.has(call.name) || !visible.has(call.name)) {
+            throw new Error(`dag node "${parent.id}": tool ${call.name} is not allowed`)
+          }
+          const id = `${parent.id}-call-${index}`
+          let parsed: unknown
+          try {
+            parsed = JSON.parse(call.arguments)
+          } catch (error) {
+            throw new Error(`dag node "${parent.id}": invalid arguments for ${call.name}`, { cause: error })
+          }
+          const validated = z.record(z.string(), z.unknown()).safeParse(parsed)
+          if (!validated.success) {
+            throw new Error(`dag node "${parent.id}": arguments for ${call.name} must be an object`)
+          }
+          const args = validated.data
+          const config: DagNodeConfig = {
+            id,
+            name: `${parent.name}→${call.name}`,
+            kind: 'tool',
+            tool: call.name,
+            arguments: args,
+            effect: 'pure',
+            dependsOn: [parent.id],
+          }
+          if (configById.has(id) || spawnedConfigs.has(id)) throw new Error(`duplicate spawned node id: ${id}`)
+          spawnedConfigs.set(id, config)
+          callsByNode.set(id, call)
+          children.push(id)
+          nodes.push({ id, name: config.name, kind: 'tool', dependsOn: [parent.id] })
+        })
+      }
       const contId = `${parent.id}-cont`
       if (configById.has(contId) || spawnedConfigs.has(contId)) throw new Error(`duplicate spawned node id: ${contId}`)
       const contConfig: DagNodeConfig = {
@@ -407,7 +538,7 @@ export async function runDagTurn(options: {
         spawnTools: root.spawnTools,
         useInput: root.useInput,
         arguments: {},
-        dependsOn: [parent.id, ...toolIds],
+        dependsOn: [parent.id, ...children],
       }
       spawnedConfigs.set(contId, contConfig)
       depth.set(contId, nextDepth)
@@ -468,49 +599,67 @@ export async function runDagTurn(options: {
   const outcome = await runOutOfOrder<NodeResult>(graph, {
     runReason: async (node) => {
       const config = resolveConfig(node.id)
-      const route = options.prepareRequest === undefined
-        ? { config: { provider: options.provider, model: options.model } }
-        : await options.prepareRequest()
-      signal.throwIfAborted()
+      const meter = planned
+        ? { budget: planned.budget, limit: planned.budget.allowance('reason', --pendingReasons) }
+        : undefined
+      const route = await routeFor(options, meter?.limit)
       const eligible = new Set<string>()
-      const deps = ancestorCone(node.id).map((id): Dependency => {
+      const editing = node.id === revisionId
+      const deps = (editing && !includeEvidence ? config.dependsOn : ancestorCone(node.id)).map((id): Dependency => {
         const dep = resolveConfig(id)
         const result = resultOf(id).text
+        const call = callsByNode.get(id)
+        if (planned && call) {
+          return { id, name: dep.name, result, call: {
+            id: call.id, name: call.name, arguments: { prompt: dep.prompt, inputs: dep.dependsOn.slice(1) },
+          } }
+        }
         if (dep.kind !== 'tool' || !dep.tool) return { id, name: dep.name, result }
         if (configById.has(id) && !reserved.has(dep.tool)
           && (legacy || config.spawnTools?.includes(dep.tool))) eligible.add(dep.tool)
-        const call = callsByNode.get(id)
         if (!call) return { id, name: dep.name, result }
         return { id, name: dep.name, result, call: { id: call.id, name: dep.tool, arguments: dep.arguments } }
       })
       const allowCalls = (depth.get(node.id) ?? 0) < maxDepth && callsByNode.size < maxCalls
-      const tools = allowCalls && eligible.size > 0
-        ? ctx.tools.schemas(ctx.agents.requireInitiator()).filter(tool => eligible.has(tool.name))
-        : []
-      const capture = (original.get(node.id) ?? config).id === dag.outputNode
-        ? new AssistantStreamAccumulator() : undefined
+      const terminal = (original.get(node.id) ?? config).id === dag.outputNode
+      const tools = planned
+        ? !editing && allowCalls && node.spawn && spareRequests >= 2 && configById.size + spawnedConfigs.size + 2 <= planned.config.maxNodes
+          ? [expansionTool(planned.config)] : []
+        : allowCalls && eligible.size > 0
+          ? visibleTools(ctx).filter(tool => eligible.has(tool.name))
+          : []
+      const capture = terminal ? new AssistantStreamAccumulator() : undefined
       const result = await runReasonNode(ctx, config, deps, route, options.sessionId, signal, tools,
-        config.useInput ? options.input ?? [] : [], capture)
-      if (result.toolCalls) offered.set(node.id, new Set(tools.map(tool => tool.name)))
-      if (capture && !result.toolCalls) {
-        const stream = [...capture.snapshot()]
-        const assembled = assembleAssistantStream(stream)
-        const { provider, model } = route.config
-        const message = createAssistantMessage({
-          content: assembled.blocks(),
-          source: {
-            provider, model,
-            ...assembled.replayState !== undefined ? { replayState: assembled.replayState } : {},
-          },
-        })
-        answer = { message, stream, ...assembled.usage === undefined ? {} : { usage: assembled.usage } }
+        config.useInput ? options.input ?? [] : [], capture,
+        planned ? workerInstructions(planned.config, terminal) : undefined, meter,
+        planned && terminal ? [
+          editing ? config.prompt : planned.length?.reminder,
+          planned.checker.reminder(evidenceFor(node.id), planned.length?.scope === 'whole' ? planned.length.limit : undefined),
+        ].filter(Boolean).join('\n') : undefined)
+      if (result.toolCalls) {
+        if (editing || !node.spawn) throw new Error('a delegated check cannot expand the graph')
+        offered.set(node.id, new Set(tools.map(tool => tool.name)))
       }
+      if (capture && !result.toolCalls) answer = capturedAnswer(capture, route.config)
       return result
     },
     runTool: async (node) => {
       const config = resolveConfig(node.id)
+      if (planned) {
+        // Resolve again at admission. A replaced symlink must not expand the
+        // approved CLI scope between model planning and tool execution.
+        if (config.tool === 'read' && planned.config.workspace) {
+          const path = resolve(planned.config.workspace, config.name)
+          if (await realpath(path) !== path || !(await stat(path)).isFile()) {
+            throw new Error('planned input is no longer a regular workspace file')
+          }
+          signal.throwIfAborted()
+        }
+        requireInputs(ctx, [config])
+        planned.attemptedInputs.push(node.id)
+      }
       const call = callsByNode.get(node.id)
-      if (call && !ctx.tools.schemas(ctx.agents.requireInitiator()).some(tool => tool.name === call.name)) {
+      if (call && !visibleTools(ctx).some(tool => tool.name === call.name)) {
         throw new Error(`dag node "${node.id}": tool ${call.name} is no longer visible`)
       }
       return { text: await runToolNode(ctx, config, signal) }
@@ -518,7 +667,7 @@ export async function runDagTurn(options: {
   }, {
     signal,
     ...(options.maxParallelTools === undefined ? {} : { maxParallelTools: options.maxParallelTools }),
-    toolMode: node => ctx.tools.executionMode(toolInput(ctx, resolveConfig(node.id), signal)).kind,
+    toolMode: node => toolMode(ctx, resolveConfig(node.id), signal),
   })
   const endedAt = Date.now()
 
@@ -541,8 +690,16 @@ export async function runDagTurn(options: {
     spawned: outcome.spawned,
     results,
     usageByNode,
+    ...planned ? {
+      planning: planned.planning,
+      budget: planned.budget.snapshot(),
+      graph: [...configById.keys(), ...spawnedConfigs.keys()].map((id) => {
+        const node = graph.get(id)
+        return { id, kind: node.kind, name: node.name, dependsOn: node.dependsOn ?? [] }
+      }),
+    } : {},
   }
-  await writeFile(dag.tracePath, `${JSON.stringify(trace, null, 2)}\n`, 'utf8')
+  await writeFile(dag.tracePath, `${JSON.stringify(trace, null, 2)}\n`, { mode: 0o600 })
   signal.throwIfAborted()
   if (answer) options.onAnswer?.(answer)
   return trace

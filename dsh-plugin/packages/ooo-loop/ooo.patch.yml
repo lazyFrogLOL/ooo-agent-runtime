@@ -15,6 +15,14 @@
 - id: agent-loop
   disabled: true
 
+# 追问使用会话正文，无需附加宿主事件日志或加载的包清单。
+- id: session-log-deepseek
+  config:
+    enabled: false
+- id: plugin-package-inventory-deepseek
+  config:
+    enabled: false
+
 - insert:
     - id: ooo-loop
       name: "@deepseek-ai/dsh-ooo-loop"
