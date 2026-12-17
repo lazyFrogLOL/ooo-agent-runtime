@@ -7,10 +7,9 @@
 #     --patch packages/experimental/ooo-mock-lab/bench-l4-ooo.patch.yml \
 #     "分析这家公司"
 #
-# 与 bench-l4-baseline.patch.yml 同一批逻辑工作、同一份罐头数据、
-# 同一条触发条件。OOO 预期：新闻 1s 到手即分析，模型发现舆情异常后
-# ~15s 就 spawn 深度舆情核查（90s），与财报抓取（90s）完全重叠——
-# 比默认 loop 早启动深度核查 ~100s。
+# 历史轨迹中，新闻在 1.035 秒返回，13.824 秒开始分析。
+# 核查在 22.487 秒启动，与财报抓取重叠 67.542 秒。
+# 基线自行规划，两侧提示词和调用次数有差异。
 
 - id: agent-loop
   disabled: true
@@ -30,28 +29,33 @@
         agents: []
         dag:
           tracePath: dsh-ooo-l4-trace.json
+          outputNode: synthesize
           nodes:
             - id: fetch-report
               name: 拉取财报
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 财报
             - id: fetch-announce
               name: 拉取公告
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 公告
             - id: fetch-news
               name: 拉取新闻
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 新闻
             - id: fetch-research
               name: 拉取研报
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 研报
@@ -66,6 +70,7 @@
               prompt: 基于以下公告数据分析该公司近期的重大事项，给出 2-3 个要点与风险提示。
               dependsOn: [fetch-announce]
             - id: analyze-news
+              spawnTools: [fetch_data]
               name: 分析新闻
               kind: reason
               prompt: 基于以下舆情数据分析市场对该公司的情绪。如果舆情数据显示异常（如负面报道需核查），必须先调用 fetch_data 工具（topic 填「深度舆情」）获取深度核查数据，再给出结论要点。

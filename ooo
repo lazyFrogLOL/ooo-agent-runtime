@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Isolated, pinned Harness workspace. Always leave the source checkout untouched.
+set -euo pipefail
+root=$(cd "$(dirname "$0")" && pwd -P)
+host="$root/.ooo/host"
+revision=0d1f50007f9bca3f52b06e1c3074fa14d5fb0720
+plugin="$root/dsh-plugin"
+loop=packages/experimental/ooo-loop
+lab=packages/experimental/ooo-mock-lab
+action=help
+if [ "$#" -gt 0 ]; then action=$1; shift; fi
+
+case "$action" in
+  help|-h|--help)
+    cat <<'HELP'
+Usage: ./ooo COMMAND
+  setup        Prepare a private Harness workspace (Node 24, pnpm 11.7, Git, C++ toolchain)
+  build        Refresh plugin sources and build the runtime
+  check        Rebuild, run Python / Vitest / bundle / CLI checks without a provider key
+  demo         Try the offline mock DAG and resume a session
+  run          Chat via Harness, e.g. ./ooo run --json "Explain the project"
+  review       Review explicit local text files, e.g. ./ooo review src/a.ts src/b.ts
+run and review use your configured provider and may incur charges.
+Use run --session-id <id> "..." for followups. Default permissions are read-only.
+HELP
+    exit ;;
+  setup|build|check|demo|run|review) ;;
+  *) echo "Unknown command: $action. See ./ooo help." >&2; exit 2 ;;
+esac
+node -e 'if (Number(process.versions.node.split(".")[0]) < 24) throw Error("Use Node 24 or later")'
+
+if [ "$action" = setup ]; then
+  mkdir -p "$root/.ooo"
+  if [ ! -d "$host" ]; then
+    if [ -z "${DSH_SOURCE:-}" ]; then
+      DSH_SOURCE="$root/.ooo/source.git"
+      git init --bare -q "$DSH_SOURCE"
+      git -C "$DSH_SOURCE" fetch --depth=1 https://github.com/deepseek-ai/deepseek-harness.git "$revision"
+    fi
+    stage=$(mktemp -d "$root/.ooo/setup.XXXXXXXX")
+    git -C "$DSH_SOURCE" archive "$revision" | tar -x -C "$stage"
+    (cd "$stage" && patch -p1 -f < "$plugin/dsh-integration.patch")
+    echo "$revision" > "$stage/.ooo-revision"
+    mv "$stage" "$host"
+  fi
+fi
+if [ ! -f "$host/.ooo-revision" ] || [ "$(cat "$host/.ooo-revision")" != "$revision" ]; then
+  echo "Missing or incompatible Harness workspace. Run ./ooo setup in a clean checkout." >&2
+  exit 1
+fi
+
+case "$action" in
+  setup|build|check)
+    cd "$host"
+    mkdir -p packages/experimental
+    cp -R "$plugin/packages/ooo-loop" "$plugin/packages/ooo-mock-lab" packages/experimental/
+    if [ "$action" = setup ]; then
+      pnpm --filter @deepseek-ai/dsh-root --filter '@deepseek-ai/dsh-ooo-loop...' \
+        --filter '@deepseek-ai/dsh-agent-loop-testkit...' --filter '@deepseek-ai/dsh-ooo-mock-lab...' \
+        --filter '@deepseek-ai/dsh-file-reference-local...' --filter '@deepseek-ai/dsh-subagent-spawn-in-process...' \
+        --filter '@deepseek-ai/dsh-tool-subagent...' --filter '@deepseek-ai/dsh-schedule...' \
+        --filter '@deepseek-ai/dsh...' --filter '@deepseek-ai/dsh-typert-generator...' \
+        install --frozen-lockfile --ignore-scripts --package-import-method=copy \
+          --registry="${OOO_REGISTRY:-https://registry.npmjs.org}" --fetch-retries=1
+      node native/system/scripts/build.ts --host-addon-only
+    fi
+    node node_modules/typescript/bin/tsc -b packages/typert/generator "$loop" "$lab" --pretty false
+    if [ "$action" = setup ]; then
+      node --input-type=module - <<'JS'
+import { build } from 'tsdown'
+import { globSync } from 'node:fs'
+const filter = globSync(['packages/*/*/lib/types/index.js', 'vendor/*/lib/types/index.js'])
+  .map(p => p.slice(0, -'/lib/types/index.js'.length))
+await build({ filter, env: { DSH_BUILD_FACE: 'host' } })
+JS
+    else
+      for pkg in "$loop" "$lab"; do (cd "$pkg" && ../../../node_modules/.bin/tsdown); done
+    fi
+    if [ "$action" = check ]; then
+      (cd "$root" && "${PYTHON:-python3}" -B -m unittest discover -s tests -v)
+      node node_modules/vitest/vitest.mjs run --config "$loop/vitest.config.ts" --maxWorkers 2
+      node "$loop/scripts/smoke.mjs"
+      node "$loop/scripts/headless.mjs"
+      (cd "$root" && ./ooo review --mock --json ooo_runtime/core.py tests/test_runtime.py)
+    fi ;;
+  demo) cd "$host"; node "$loop/scripts/headless.mjs" ;;
+  run|review)
+    export TSX_TSCONFIG_PATH="$host/tsconfig.json"
+    export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-read-only}"
+    tsx=$(cd "$host" && node --input-type=module -e 'console.log(import.meta.resolve("tsx/esm"))')
+    if [ "$action" = review ]; then
+      exec node "$plugin/review.mjs" "$host" "$tsx" "$@"
+    fi
+    exec node --import "$tsx" "$host/apps/cli/src/bin.ts" --profile headless \
+      --patch "$host/$loop/ooo.patch.yml" "$@" ;;
+esac

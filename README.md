@@ -1,18 +1,40 @@
 # OOO Agent Runtime
 
-> Dependency-aware 的实验性 Out-of-Order Agent Runtime。副作用隔离与持久恢复尚未完成。
->
-> 核心命题：传统 Agent 是一条同步阻塞的思维链（`LLM → tool → WAIT → LLM`）；
-> 本 runtime 把 Agent 改成**事件驱动的任务调度器**——慢工具 pending 期间，
-> agent core 继续消费 READY 任务，结果以事件形式回来后唤醒依赖节点。
+OOO 在 DeepSeek Harness 上实现了按依赖调度的 Agent 运行时。等待慢工具时，模型可以先处理其他已就绪分支，提前派发后续查询。当前提供对话和只读代码审查两个入口，处于实验阶段。
 
-**场景观测（历史真实模型对照，非通用性能保证）**：OOO 的收益不只来自同批并行，还来自**提前决策、提前派发后继工作**——
-慢工具 + 发现式慢 follow-up 地形下快 27.5%（1.38×）；工作可折叠进一次调用的
-地形下反而慢 28%（调用开销经济学）。详见[技术报告](docs/OOO-Agent-Runtime-技术报告.md)。
+## 在本地运行
+
+需要 Bash、Git、patch、tar、带开发头文件的 Node 24、pnpm 11.7 和原生编译工具链。测试还使用 Python 3.8 以上版本。在 macOS arm64 上验证过。首次安装会在 `.ooo/host` 构建固定版本的 Harness，约占 1.1 GB，无需修改现有宿主。
+
+```bash
+./ooo setup
+./ooo demo
+./ooo review --mock ooo_runtime/core.py tests/test_runtime.py
+./ooo check
+```
+
+`demo` 演示静态图、动态追加查询、重启后追问。带 `--mock` 的代码审查会实际读取指定文件，使用脚本化回答验证流程，不评价代码质量。`check` 重建插件，运行 Python、Vitest、打包和 CLI 回归测试。三条命令均无需 API 密钥。
+
+### 使用自己的模型
+
+以下命令将用户输入或指定代码交给宿主配置的模型，可能产生费用。默认模型配置来自固定版本的 Harness，可用 `DEEPSEEK_API_KEY` 提供密钥。只传入允许发送的文件，先排除密钥和敏感数据。
+
+```bash
+./ooo review --json --focus "检查取消后是否仍有任务运行" ooo_runtime/core.py tests/test_runtime.py
+./ooo run --session-id "$SESSION_ID" "针对刚才的问题，给出最小回归用例"
+./ooo run --json "解释当前项目的测试入口"
+```
+
+`review` 强制使用只读模式。每个文件对应一个读取节点和一个分析节点，最后汇总，N 个不同文件会产生 N+1 个逻辑推理请求。仅接受当前目录下显式指定的 UTF-8 文本文件，每个文件至多 50 KiB、2,000 行、每行 2,000 字符。文件内容会进入汇总请求，应按模型上下文大小控制文件数量。临时图和 trace 在退出时清理，宿主保存会话。使用 `--json` 可取得会话 ID，将其赋给 `SESSION_ID` 后可追问。
+
+`run` 使用普通对话循环，默认只读，沿用显式设置的 `DSH_PERMISSION_MODE`。已完成的 DAG 可在同一工作目录用 `run --session-id` 追问。中断的 DAG 尚不能逐节点恢复。业务操作 ID 只在单图内查重，外部写入不具备事务保证。
+
+调度收益与任务结构有关。历史 L4 对照中总耗时缩短约 27.5%，L3 中则增加约 28%。两侧规划和请求有差异，详见[技术报告](docs/OOO-Agent-Runtime-技术报告.md)。[插件说明](dsh-plugin/packages/ooo-loop/README.zh.md)列出工具授权、预算和会话行为。
 
 ## 仓库结构
 
 ```
+├── ooo                                    # 本地 CLI 入口
 ├── ooo_runtime/  examples/  benchmarks/   # Python v0.1 原型（三分钟看懂想法）
 ├── docs/                                  # 设计总览（单一权威入口）+ 设计文档
                                            # + 技术报告 + 评审/竞品文档 + 甘特图
@@ -45,8 +67,6 @@ dsh 插件线把它做成真实框架里的可替换 agent loop（fork agent-loo
 可运行最小骨架：先覆盖「动态 DAG + 事件驱动乱序调度 + 提交屏障」，
 推测执行与 durable recovery 留作 roadmap。
 
-DSH 插件已补充失败/取消停止派发、工具独占与并发限制、严格模型参数/结束状态、首轮 inbox 收敛及专门回归测试。当前依然是首轮配置 DAG 实验，不具备完整请求历史或安全事务提交，详见[插件说明](dsh-plugin/packages/ooo-loop/README.zh.md)。
-
 ## CPU 类比映射
 
 | CPU | 本 runtime |
@@ -55,7 +75,7 @@ DSH 插件已补充失败/取消停止派发、工具独占与并发限制、严
 | register dependency | `depends_on` |
 | reservation station / ready queue | `TaskGraph.ready()` 扫描 |
 | cache miss | 慢 `TOOL` 任务 |
-| 单核流水线 | `REASON` 任务共享的 agent core（Semaphore(1)） |
+| 单核流水线 | `REASON` 任务共享的 agent core（按计划优先级一次派发一个） |
 | 动态依赖发现 | `Task.spawn`：任务完成后向图中注入新任务 |
 | reorder buffer / retirement | commit barrier：`IRREVERSIBLE` 任务只在依赖全部 DONE 后提交副作用 |
 
@@ -98,6 +118,7 @@ Out-of-Order 相对 Parallel-Join 的两个增益来源，图上都清晰可见�
 
 ```
 ooo-runtime/
+├── ooo                                    # 本地 CLI 入口
 ├── ooo_runtime/
 │   └── core.py            # Task / TaskGraph / Runtime（三种调度模式）/ commit barrier
 ├── examples/

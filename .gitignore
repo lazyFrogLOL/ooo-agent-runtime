@@ -5,3 +5,6 @@ node_modules/
 lib/
 *.tsbuildinfo
 .DS_Store
+
+# Isolated Harness workspace
+/.ooo/

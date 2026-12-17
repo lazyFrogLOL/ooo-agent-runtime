@@ -12,34 +12,19 @@
 
 ## 复现步骤
 
+在独立仓库根目录运行 `./ooo setup`。脚本从 GitHub 取出固定提交 `0d1f50007f9bca3f52b06e1c3074fa14d5fb0720`，以 Git archive 建立副本、应用集成补丁、按锁文件安装依赖、编译原生模块并构建宿主和插件。可设置 `DSH_SOURCE` 指向已有的本地 Harness Git 仓库，或用 `OOO_REGISTRY` 指定 npm 镜像。插件源码改动后运行 `./ooo build` 刷新副本。
+
 ```bash
-# 1. 克隆宿主（固定在开发时的 commit）
-git clone https://github.com/deepseek-ai/deepseek-harness.git
-cd deepseek-harness && git checkout 0d1f50007f
+./ooo check
+./ooo demo
+./ooo review --mock --json ooo_runtime/core.py tests/test_runtime.py
+```
 
-# 2. 应用宿主集成 patch（tsconfig.host.json 两行 references + pnpm-lock）
-git apply /path/to/ooo-agent-runtime/dsh-plugin/dsh-integration.patch
+若要单独对照场景，进入 `.ooo/host` 后运行以下命令。示例 trace 相对于启动目录写入，同名文件会被覆盖。CLI 的 `demo` 使用临时路径。
 
-# 3. 拷入两个实验包
-cp -r /path/to/ooo-agent-runtime/dsh-plugin/packages/ooo-loop packages/experimental/
-cp -r /path/to/ooo-agent-runtime/dsh-plugin/packages/ooo-mock-lab packages/experimental/
-
-# 4. 安装与构建（native 模块需要带开发头文件的 Node，如 Homebrew Node）
-pnpm install
-PATH=/opt/homebrew/bin:$PATH pnpm run build:native-system
-node ./node_modules/typescript/bin/tsc -b packages/experimental/ooo-loop packages/experimental/ooo-mock-lab
-(cd packages/experimental/ooo-loop && pnpm exec tsdown)
-(cd packages/experimental/ooo-mock-lab && pnpm exec tsdown)
-
-# 5. 跑 benchmark（headless profile，mock 场景无需 API key）
-pnpm dsh --profile headless \
-  --patch packages/experimental/ooo-mock-lab/bench.patch.yml "分析这家公司"       # 基线
-pnpm dsh --profile headless \
-  --patch packages/experimental/ooo-mock-lab/bench-ooo.patch.yml "分析这家公司"   # OOO
-
-# 6. 提取时间线 / 读 trace
-python3 packages/experimental/ooo-mock-lab/scripts/extract-timing.py
-# OOO 侧 trace 路径在各 patch 的 dag.tracePath 里（当前指向开发机绝对路径，按需修改）
+```bash
+pnpm dsh --profile headless --patch packages/experimental/ooo-mock-lab/bench.patch.yml "分析这家公司"
+pnpm dsh --profile headless --patch packages/experimental/ooo-mock-lab/bench-ooo.patch.yml "分析这家公司"
 ```
 
 ## 验证本 fork
@@ -52,6 +37,13 @@ node ./node_modules/typescript/bin/tsc --build packages/experimental/ooo-loop --
 ```
 
 必须使用包级配置：宿主 testkit 会间接导入原 loop，该配置将其统一映射到本 fork。仅运行宿主默认测试不能证明 OOO 路径正确；`.e2e.ts` 真实提供方测试不在这个命令内。
+
+另有一项使用真实 DeepSeek 接口的缓存测试，它只发送测试用的合成提示词。设置 `DEEPSEEK_API_KEY` 后，单独执行以下命令会产生 API 用量。未设置密钥时由原用例自行跳过。
+
+```bash
+# 在 .ooo/host 中
+node node_modules/vitest/vitest.mjs run --config packages/experimental/ooo-loop/vitest.live.config.ts --maxWorkers 1
+```
 
 ## 场景 patch 一览
 

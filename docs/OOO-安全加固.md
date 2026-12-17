@@ -1,5 +1,7 @@
 # OOO 插件第一轮正确性加固
 
+> 本文记录第一轮的历史状态。后续变更及运行方式见[插件说明](../dsh-plugin/packages/ooo-loop/README.zh.md)和[本地 CLI](../README.md)。
+
 ## 范围
 
 本轮只加固 `dsh-plugin/packages/ooo-loop` 的现有实验路径，不改 Python 原型或宿主源码，不实现推测执行、完整持久恢复或事务提交。不配置 `dag` 时保留普通对话循环；配置时仍然只在首轮执行手写 DAG。

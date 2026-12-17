@@ -73,21 +73,124 @@ export interface ScheduleOutcome {
   readonly spawned: readonly string[]
 }
 
-/** Dynamic task graph: dependency tracking plus READY scanning. */
+/** A min heap of planner positions. A newly unlocked early node wins over a later one. */
+class ReadyQueue {
+  private readonly heap: number[] = []
+
+  peek(): number | undefined { return this.heap[0] }
+
+  push(position: number): void {
+    let i = this.heap.length
+    while (i > 0) {
+      const parent = (i - 1) >> 1
+      const value = this.heap[parent]
+      if (value === undefined || value <= position) break
+      this.heap[i] = value
+      i = parent
+    }
+    this.heap[i] = position
+  }
+
+  pop(): void {
+    const last = this.heap.pop()
+    if (last === undefined || !this.heap.length) return
+    let i = 0
+    while (2 * i + 1 < this.heap.length) {
+      let child = 2 * i + 1
+      let value = this.heap[child]
+      if (value === undefined) break
+      const right = this.heap[child + 1]
+      if (right !== undefined && right < value) {
+        child++
+        value = right
+      }
+      if (value >= last) break
+      this.heap[i] = value
+      i = child
+    }
+    this.heap[i] = last
+  }
+}
+
+/** Reverse edges include forward references, so adding a spawned dependency is incremental. */
 export class TaskGraph<R = unknown> {
   private readonly nodes = new Map<string, OooNode<R>>()
   private readonly insertionOrder: string[] = []
+  private readonly positions = new Map<string, number>()
+  private readonly waiting = new Map<string, Set<OooNode<R>>>()
+  private readonly remaining = new Map<OooNode<R>, number>()
+  private readonly queues = { tool: new ReadyQueue(), reason: new ReadyQueue() }
   readonly spawned: string[] = []
 
+  private block(node: OooNode<R>, dep: string): void {
+    let waiters = this.waiting.get(dep)
+    if (!waiters) this.waiting.set(dep, waiters = new Set())
+    if (waiters.has(node)) return
+    waiters.add(node)
+    this.remaining.set(node, (this.remaining.get(node) ?? 0) + 1)
+  }
+
+  private enqueue(node: OooNode<R>): void {
+    if (this.remaining.has(node)) return
+    const position = this.positions.get(node.id)
+    if (position === undefined) throw new Error('cannot enqueue an unregistered node')
+    this.queues[node.kind].push(position)
+  }
+
+  private release(node: OooNode<R>): void {
+    const count = this.remaining.get(node)
+    if (count === undefined) throw new Error('dependency released twice')
+    if (count === 1) this.remaining.delete(node)
+    else this.remaining.set(node, count - 1)
+  }
+
+  /** @internal Publish a successful completion only after spawn and rerouting finish. */
+  complete(node: OooNode<R>): void {
+    node.status = 'done'
+    for (const waiter of this.waiting.get(node.id) ?? []) {
+      this.release(waiter)
+      this.enqueue(waiter)
+    }
+    this.waiting.delete(node.id)
+  }
+
+  /** @internal Select the earliest admissible node across both resources. */
+  nextReady(reasonFree: boolean, toolFree: boolean): OooNode<R> | undefined {
+    const reason = reasonFree ? this.queues.reason.peek() : undefined
+    const tool = toolFree ? this.queues.tool.peek() : undefined
+    const pos = reason === undefined ? tool : tool === undefined ? reason : Math.min(reason, tool)
+    if (pos === undefined) return undefined
+    const id = this.insertionOrder[pos]
+    if (id === undefined) throw new Error('invalid ready queue position')
+    return this.get(id)
+  }
+
+  /** @internal Reserve a READY node immediately before invoking its executor. */
+  start(node: OooNode<R>): void {
+    this.queues[node.kind].pop()
+    node.status = 'running'
+  }
+
   add(...nodes: readonly OooNode<R>[]): void {
+    const ids = new Set<string>()
     for (const node of nodes) {
-      if (this.nodes.has(node.id)) throw new Error(`duplicate node id: ${node.id}`)
+      if (this.nodes.has(node.id) || ids.has(node.id)) throw new Error(`duplicate node id: ${node.id}`)
+      ids.add(node.id)
+    }
+    for (const node of nodes) {
       // Forward references are legal: a node may depend on a node that a
       // running task will spawn later (dynamic discovery). A misspelled dep
       // surfaces as a scheduler deadlock with diagnostics, not silently.
       node.status ??= 'pending'
       this.nodes.set(node.id, node)
+      this.positions.set(node.id, this.insertionOrder.length)
       this.insertionOrder.push(node.id)
+      if (node.status === 'done') this.complete(node)
+      if (node.status !== 'pending') continue
+      for (const dep of node.dependsOn ?? []) {
+        if (this.nodes.get(dep)?.status !== 'done') this.block(node, dep)
+      }
+      this.enqueue(node)
     }
   }
 
@@ -139,10 +242,16 @@ export class TaskGraph<R = unknown> {
    * legitimate dependency on the spawner is never rewritten.
    */
   rerouteDependents(fromId: string, toId: string): void {
-    for (const node of this.nodes.values()) {
-      if (node.status !== 'pending' || node.dependsOn === undefined) continue
-      if (!node.dependsOn.includes(fromId)) continue
+    if (fromId === toId) return
+    const waiters = this.waiting.get(fromId)
+    if (!waiters) return
+    this.waiting.delete(fromId)
+    for (const node of waiters) {
+      if (!node.dependsOn) throw new Error('missing dependency list')
       node.dependsOn = node.dependsOn.map(dep => dep === fromId ? toId : dep)
+      this.release(node)
+      if (this.nodes.get(toId)?.status !== 'done') this.block(node, toId)
+      this.enqueue(node)
     }
   }
 
@@ -198,6 +307,10 @@ export async function runOutOfOrder<R>(
     throw new RangeError('maxParallelTools must be a positive integer')
   }
   const inflight = new Set<Promise<void>>()
+  let failure = graph.firstFailure()
+  let wake = Promise.withResolvers<void>()
+  const stopped = () => options.signal?.aborted || failure !== undefined
+  const toolAvailable = () => !exclusiveRunning && toolsRunning < maxParallelTools
 
   // Total by construction: never rejects, so no detached run can trigger an
   // unhandled rejection. Failures are recorded on the node and surfaced by the
@@ -208,11 +321,15 @@ export async function runOutOfOrder<R>(
       const result = node.kind === 'reason'
         ? await executors.runReason(node)
         : await executors.runTool(node)
-      node.result = result
-      node.status = 'done'
       const spawned = node.spawn?.(result) ?? []
-      if (spawned.length > 0) graph.addSpawned(node.id, spawned)
+      if (spawned.length > 0) {
+        graph.addSpawned(node.id, spawned)
+        failure ??= spawned.find(child => child.status === 'failed')
+      }
+      node.result = result
+      graph.complete(node)
     } catch (error) {
+      failure ??= node
       node.status = 'failed'
       node.error = error
     }
@@ -221,12 +338,15 @@ export async function runOutOfOrder<R>(
 
   const track = (run: Promise<void>): void => {
     inflight.add(run)
-    void run.finally(() => inflight.delete(run))
+    void run.then(() => {
+      inflight.delete(run)
+      wake.resolve()
+    })
   }
 
   const dispatch = (node: OooNode<R>, exclusive = false): void => {
     assertEffectDependencies(graph, node)
-    node.status = 'running'
+    graph.start(node)
     if (node.kind === 'reason') {
       reasonRunning = true
       const run = exec(node).finally(() => { reasonRunning = false })
@@ -241,40 +361,38 @@ export async function runOutOfOrder<R>(
     }
   }
 
-  const firstFailure = (): OooNode<R> | undefined => graph.firstFailure()
-
   try {
     while (true) {
       options.signal?.throwIfAborted()
-      const failed = firstFailure()
-      if (failed !== undefined) {
-        throw new Error(`node ${failed.name} failed: ${String(failed.error)}`)
+      if (failure) {
+        const failed = graph.firstFailure() ?? failure
+        throw new Error(`node ${failed.name} failed: ${String(failed.error)}`, { cause: failed.error })
       }
-      if (graph.isDone()) break
-      let exclusiveWaiting = false
-      for (const node of graph.ready()) {
-        if (options.signal?.aborted || firstFailure() !== undefined) break
-        if (node.kind === 'reason' && reasonRunning) continue
-        if (node.kind === 'tool') {
-          if (exclusiveRunning || exclusiveWaiting) continue
-          const exclusive = node.effect === 'irreversible' || options.toolMode?.(node) === 'exclusive'
-          if (exclusive && toolsRunning > 0) {
-            exclusiveWaiting = true
-            continue
-          }
-          if (toolsRunning >= maxParallelTools) continue
-          if (options.signal?.aborted || firstFailure() !== undefined) break
-          dispatch(node, exclusive)
-        } else {
+      let toolFree = toolAvailable()
+      while (!stopped()) {
+        const node = graph.nextReady(!reasonRunning, toolFree)
+        if (!node) break
+        if (node.kind === 'reason') {
           dispatch(node)
+          continue
         }
+        const exclusive = node.effect === 'irreversible' || options.toolMode?.(node) === 'exclusive'
+        if (exclusive && toolsRunning > 0) {
+          toolFree = false
+          continue
+        }
+        if (stopped()) break
+        dispatch(node, exclusive)
+        toolFree = toolAvailable()
       }
-      if (options.signal?.aborted || firstFailure() !== undefined) continue
+      if (stopped()) continue
       if (inflight.size === 0) {
+        if (graph.isDone()) break
         throw new Error(`scheduler deadlock: unfinished nodes [${graph.unfinished().join(', ')}]`)
       }
-      // Wake on the first completion anywhere, then rescan the whole graph.
-      await Promise.race(inflight)
+      // One waiter per wave avoids repeated race handlers on a long-lived tool.
+      await wake.promise
+      wake = Promise.withResolvers<void>()
     }
   } finally {
     // All exit paths drain only admitted work, including admission-policy errors.

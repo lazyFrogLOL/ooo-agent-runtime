@@ -19,21 +19,33 @@ With `dag`, turn 1 executes the configured graph. Its waking input is claimed an
     maxParallelToolCalls: 4
     dag:
       tracePath: /tmp/ooo-trace.json
+      outputNode: analyze
       nodes:
         - id: fetch
           name: fetch evidence
           kind: tool
           tool: registered_read_tool
+          effect: pure
           arguments: {}
         - id: analyze
           name: analyze evidence
           kind: reason
           prompt: Summarize the evidence.
+          useInput: true
+          spawnTools: [registered_read_tool]
           dependsOn: [fetch]
     agents: []
 ```
 
-Tool names must be registered in the host. A REASON response may spawn only tools advertised from the graph's declared tool set. Model arguments must parse to a JSON object; invalid JSON, arrays, scalar values, and undeclared tool names fail the node without dispatching the spawned batch.
+Set `outputNode` to a terminal REASON. Only its last successful continuation is published as a durable Assistant answer, after the full graph and trace write succeed. Omitting it keeps trace-only behavior. Set `useInput: true` to include triggering user messages in a branch and its continuations. Each REASON uses the host's `agent/request` and `prepareCall` route, including reasoning settings and `maxTokens`.
+
+### Tool admission and budgets
+
+- Mark query roots `effect: pure` and list each permitted tool in the REASON's `spawnTools`. Only completed static ancestors visible to the initiating Agent qualify. Visibility is checked again on spawn and dispatch. An empty list disables spawning.
+- Any use behind a dependency, with an `operationId` or with effect `idempotent` or `irreversible` reserves that name across the graph. An operation ID is unique within one plan and maps to the stable call ID `ooo:op:<id>`. External systems own cross-run deduplication.
+- Legacy graphs lacking all four of `outputNode`, `effect`, `operationId` and `spawnTools` assume root tools are repeatable queries. Annotate these graphs before introducing effects. The runtime trusts the declared classification.
+- Defaults are 8 continuation levels per branch and 64 added calls per graph. Configure `maxSpawnDepth` and `maxSpawnedCalls` to change them. Exceeded budgets, duplicate call IDs, non-object JSON arguments and forbidden calls reject the batch.
+- Static cycles, unknown dependencies, duplicate node or operation IDs and invalid output nodes fail before dispatch. Each continuation retains its initial instructions and receives arguments and results paired by call and node ID.
 
 ## Scheduling and failure behavior
 
@@ -61,14 +73,10 @@ The package config includes all `.spec.ts` files, excludes live-provider `.e2e.t
 - `dag-inbox.spec.ts`: real Cordis services, Agent driver/factory, inbox behavior, and registered tool admission; external model responses are deterministic fixtures.
 - Other specs retain coverage of the inherited serial loop.
 
-These are source-level tests, not a shipped Loader/CLI end-to-end certification or a production-readiness claim.
+The review and hardening specs cover branch policies, continuations, cancellation, output settlement and scheduler scan counts. Run `node packages/experimental/ooo-loop/scripts/headless.mjs` in the built host for offline CLI and cross-process resume checks.
 
-## Known limitations and deferred work
+## Known limitations
 
-The DAG path remains an experiment: model requests bypass the normal prompt/request middleware, and per-node requests, responses, tool events, usage, and dependency changes are not recorded as a resumable session history. Only trigger input and turn boundaries are logged; a successful side-channel trace contains textual results. Tool additional contexts, `concludesTurn`, and non-text outputs are not integrated into DAG reasoning. Do not use tools requiring those features in this mode.
+Completed conversations can resume. Mid-graph recovery, complete request replay, graph-wide token limits and forced shutdown deadlines remain open. DAG requests skip full system prompt assembly and `agent/pre-step`. Avoid tools that depend on additional contexts, `concludesTurn` or non-text output.
 
-There is no speculative execution, read/write conflict inference, result staging, atomic external commit, durable DAG recovery, node/token budget, or timeout-enforced drain. A dependency-ready assertion is not a CPU reorder buffer. The DAG config does not expose scheduler effect classifications. Duplicate IDs are rejected by the graph; missing dependencies or cycles may only surface at runtime, so validate externally before using effectful graphs. Trace paths should be unique per agent/run and their directories must already exist.
-
-## Model, token, and cache effects
-
-Each REASON is a separate one-shot request containing its prompt and ancestor results, plus the declared tool schemas. More frequent decisions can launch follow-up tools sooner, but add model calls and context cost; prompt-prefix reuse is not guaranteed. Trigger text is not injected into these requests. Measure end-to-end latency, quality, and tokens together rather than treating core utilization as the objective.
+Each REASON adds a separate request and context overhead. Session usage covers the final answer. Successful traces store text results and provider-reported `usageByNode`, omitting missing counters. Prompt-prefix reuse is not guaranteed. Use a private, existing directory and a unique trace path per run because traces can contain sensitive data.

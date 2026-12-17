@@ -33,32 +33,38 @@
         agents: []
         dag:
           tracePath: dsh-ooo-l3-trace.json
+          outputNode: synthesize
           nodes:
             - id: fetch-report
               name: 拉取财报
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 财报
             - id: fetch-announce
               name: 拉取公告
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 公告
             - id: fetch-news
               name: 拉取新闻
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 新闻
             - id: fetch-research
               name: 拉取研报
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 研报
             - id: analyze-report
+              spawnTools: [fetch_data]
               name: 分析财报
               kind: reason
               prompt: "基于以下财报数据分析该公司的财务表现。你必须先调用 fetch_data 工具（topic 填「竞争对手」）获取对标数据，再给出 3-5 个要点结论。"

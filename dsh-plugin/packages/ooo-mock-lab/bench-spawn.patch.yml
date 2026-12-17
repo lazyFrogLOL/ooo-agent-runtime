@@ -40,10 +40,12 @@
         agents: []
         dag:
           tracePath: dsh-ooo-spawn-trace.json
+          outputNode: synthesize
           nodes:
             - id: fetch-report
               name: 拉取财报
               kind: tool
+              effect: pure
               tool: mock_fetch
               arguments:
                 topic: 财报
@@ -51,6 +53,7 @@
             - id: fetch-announce
               name: 拉取公告
               kind: tool
+              effect: pure
               tool: mock_fetch
               arguments:
                 topic: 公告
@@ -58,6 +61,7 @@
             - id: fetch-news
               name: 拉取新闻
               kind: tool
+              effect: pure
               tool: mock_fetch
               arguments:
                 topic: 新闻
@@ -65,11 +69,13 @@
             - id: fetch-research
               name: 拉取研报
               kind: tool
+              effect: pure
               tool: mock_fetch
               arguments:
                 topic: 研报
                 latencyMs: 500
             - id: analyze-report
+              spawnTools: [mock_fetch]
               name: 分析财报
               kind: reason
               prompt: 分析财报数据，给出要点。

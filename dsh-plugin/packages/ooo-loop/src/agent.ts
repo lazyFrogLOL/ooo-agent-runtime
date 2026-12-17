@@ -231,7 +231,16 @@ export class ReactLoopAgent implements Agent {
 
   private async kick(): Promise<void> {
     try {
-      while (await this.turn()) {}
+      // Check the queue after the last await. Until the synchronous idle transition
+      // below, send() still sees a live driver and relies on it to accept new wakes.
+      while (await this.turn()) {
+        if (this.phase.kind !== 'running') break
+        this.phase.abort.signal.throwIfAborted()
+        if (!this.inbox.hasPending) break
+        this.phase.abort = new AbortController()
+        this.phase.wakeRequested = false
+        this.phase.step = 0
+      }
     } catch (_error) {
       // Reported failures and cancellation are contained at the driver boundary.
     } finally {
@@ -308,14 +317,31 @@ export class ReactLoopAgent implements Agent {
           this.session.append('user/message', message, { surfaceOp: 'append' })
           signal.throwIfAborted()
         }
-        await runDagTurn({
-          ctx: this.loopCtx,
-          dag: this.dag,
-          provider: this.options.provider ?? '',
-          model: this.options.model ?? '',
-          signal,
-          maxParallelTools: this.loopCtx.agentLoop.config.maxParallelToolCalls,
-        })
+        // A configured graph publishes one step. Provisional reasoning and tool
+        // calls stay private until the full graph and its trace have settled.
+        const dag = this.dag
+        const publish = dag.outputNode !== undefined
+        if (publish) {
+          phase.step = 1
+          this.session.append('step/start', { turn, step: 1 })
+        }
+        try {
+          await runDagTurn({
+            ctx: this.loopCtx,
+            dag,
+            provider: this.options.provider ?? '',
+            model: this.options.model ?? '',
+            signal,
+            maxParallelTools: this.loopCtx.agentLoop.config.maxParallelToolCalls,
+            prepareRequest: () => this.prepareRequest(turn, 1, signal),
+            sessionId: this.session.id,
+            input: messages,
+            onAnswer: answer => this.session.append('assistant/message',
+              { turn, step: 1, ...answer }, { surfaceOp: 'append' }),
+          })
+        } finally {
+          if (publish) this.session.append('step/end', { turn, step: 1 })
+        }
         signal.throwIfAborted()
         turnEnds = { kind: 'completed' }
       } else {
@@ -380,11 +406,6 @@ export class ReactLoopAgent implements Agent {
     }
     // A turn-end observer may cancel synchronously; let the driver replay only an explicit new wake.
     signal.throwIfAborted()
-    if (!this.inbox.hasPending) return false
-    phase.abort = new AbortController()
-    // A fresh controller makes a latch set on the old one stale: the live driver claims the queue itself.
-    phase.wakeRequested = false
-    phase.step = 0
     return true
   }
 

@@ -8,7 +8,7 @@
 CPU 类比映射：
     instruction        -> Task
     register dependency-> depends_on
-    reservation station-> READY queue（TaskGraph.ready_scan）
+    reservation station-> READY queue（TaskGraph.ready）
     cache miss         -> 慢 TOOL 任务
     single core        -> REASON 任务共享的 agent core（一次只跑一个推理）
     reorder buffer     -> commit log（IRREVERSIBLE 任务只在提交点产生副作用）
@@ -18,7 +18,7 @@ v0.1 边界：
     - 支持三种调度模式做对照：SEQUENTIAL / PARALLEL_JOIN / OUT_OF_ORDER
     - 支持运行时动态依赖发现（spawn）
     - 支持 effect_class 元数据与不可逆操作的提交屏障（commit gate）
-    - 暂不支持：推测执行、取消、跨进程 durable recovery（见 README roadmap）
+    - 暂不支持：推测执行、跨进程 durable recovery（见 README roadmap）
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
 
 
 class TaskKind(Enum):
@@ -47,6 +47,7 @@ class TaskStatus(Enum):
     RUNNING = "running"
     DONE = "done"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class SchedulerMode(Enum):
@@ -55,7 +56,7 @@ class SchedulerMode(Enum):
     OUT_OF_ORDER = "out_of_order"      # Level 2/3: 事件驱动，READY 即调度，动态发现
 
 
-SpawnFn = Callable[[Any], list["Task"]]
+SpawnFn = Callable[[Any], List["Task"]]
 
 
 @dataclass
@@ -93,9 +94,13 @@ class TaskGraph:
         self.order: list[str] = []  # 插入序 = planner 给出的优先级
 
     def add(self, *tasks: Task) -> None:
+        # Validate the complete batch before publishing any new node.
+        ids: set[str] = set()
         for t in tasks:
-            if t.id in self.tasks:
+            if t.id in self.tasks or t.id in ids:
                 raise ValueError(f"duplicate task id: {t.id}")
+            ids.add(t.id)
+        for t in tasks:
             self.tasks[t.id] = t
             self.order.append(t.id)
 
@@ -106,7 +111,7 @@ class TaskGraph:
             t = self.tasks[tid]
             if t.status is not TaskStatus.PENDING:
                 continue
-            if all(self.tasks[d].status is TaskStatus.DONE for d in t.depends_on):
+            if all(d in self.tasks and self.tasks[d].status is TaskStatus.DONE for d in t.depends_on):
                 out.append(t)
         return out
 
@@ -174,28 +179,49 @@ class Runtime:
 
     # ---------- 任务执行 ----------
 
-    async def _exec(self, graph: TaskGraph, task: Task, core: Optional[asyncio.Semaphore]) -> None:
-        if task.effect is EffectClass.IRREVERSIBLE:
-            self._commit_gate(graph, task)
-        if task.kind is TaskKind.REASON and core is not None:
-            async with core:  # agent core 单线程：推理任务串行
-                task.start = self.now()
-                await asyncio.sleep(task.latency * self.time_scale)
-        else:
-            task.start = self.now()
+    async def _exec(
+        self, graph: TaskGraph, task: Task, failed: Optional[asyncio.Event] = None,
+    ) -> None:
+        task.status = TaskStatus.RUNNING
+        task.start = self.now()
+        try:
+            if task.effect is EffectClass.IRREVERSIBLE:
+                self._commit_gate(graph, task)
             await asyncio.sleep(task.latency * self.time_scale)
-        task.end = self.now()
+            # Siblings may wake in the same tick, before gather/wait can
+            # observe the exception. Never enter another producer after it.
+            if failed is not None and failed.is_set():
+                task.status = TaskStatus.CANCELLED
+                return
+            result = task.produce()
+            if task.spawn is not None:
+                graph.add(*task.spawn(result))
+        except asyncio.CancelledError:
+            if failed is not None:
+                failed.set()
+            task.status = TaskStatus.CANCELLED
+            raise
+        except BaseException:
+            if failed is not None:
+                failed.set()
+            task.status = TaskStatus.FAILED
+            raise
+        finally:
+            task.end = self.now()
+        task.result = result
         task.status = TaskStatus.DONE
-        task.result = task.produce()
-        if task.spawn is not None:
-            graph.add(*task.spawn(task.result))  # 动态依赖发现
         if task.effect is EffectClass.IRREVERSIBLE:
-            self.commits.append(
-                CommitRecord(task.name, task.end, "副作用在提交点生效（commit barrier）")
-            )
+            self.commits.append(CommitRecord(task.name, task.end, "模拟提交，已检查前置依赖"))
+
+    @staticmethod
+    async def _cancel_and_drain(jobs: list[asyncio.Task]) -> None:
+        for job in jobs:
+            job.cancel()
+        if jobs:
+            await asyncio.gather(*jobs, return_exceptions=True)
 
     def _commit_gate(self, graph: TaskGraph, task: Task) -> None:
-        """提交屏障：不可逆任务的所有依赖必须已 DONE（乱序执行、按序提交）。"""
+        """提交屏障：不可逆任务的所有依赖必须已 DONE。"""
         not_done = [d for d in task.depends_on if graph.tasks[d].status is not TaskStatus.DONE]
         if not_done:
             raise RuntimeError(f"commit gate rejected {task.name}: deps not done {not_done}")
@@ -210,10 +236,9 @@ class Runtime:
             if not ready:
                 raise RuntimeError("deadlock: no ready task in sequential mode")
             task = ready[0]
-            task.status = TaskStatus.RUNNING
             if task.kind is TaskKind.TOOL:
                 blocked += task.latency
-            await self._exec(graph, task, core=None)
+            await self._exec(graph, task)
         return blocked
 
     async def _run_parallel_join(self, graph: TaskGraph) -> float:
@@ -227,50 +252,46 @@ class Runtime:
             wave = graph.ready()
             if not wave:
                 raise RuntimeError("deadlock: empty wave")
-            for t in wave:
-                t.status = TaskStatus.RUNNING
             tools = [t for t in wave if t.kind is TaskKind.TOOL]
             reasons = [t for t in wave if t.kind is TaskKind.REASON]
             if tools:
                 wave_start = self.now()
-                await asyncio.gather(*(self._exec(graph, t, core=None) for t in tools))
+                failed = asyncio.Event()
+                jobs = [asyncio.create_task(self._exec(graph, t, failed)) for t in tools]
+                try:
+                    await asyncio.gather(*jobs)
+                finally:
+                    await self._cancel_and_drain(jobs)
                 blocked += self.now() - wave_start  # join 期间模型在等
             for t in reasons:
-                await self._exec(graph, t, core=None)
+                await self._exec(graph, t)
         return blocked
 
     async def _run_out_of_order(self, graph: TaskGraph) -> float:
         """Level 2/3：事件驱动乱序调度。
 
         - TOOL 任务后台并发（不占 agent core）；
-        - REASON 任务共享单个 agent core，先到先得；
+        - REASON 任务共享单个 agent core，按计划顺序选取就绪任务；
         - 每次完成事件触发重新扫描，READY 立即调度；
         - spawn 的新任务在依赖满足的瞬间即可被调度。
         """
-        core = asyncio.Semaphore(1)
-        done_event = asyncio.Event()
-        inflight: set[asyncio.Task] = set()
-
-        async def exec_and_signal(t: Task) -> None:
-            try:
-                await self._exec(graph, t, core)
-            finally:
-                done_event.set()
-
-        while not graph.is_done():
-            for t in graph.ready():
-                t.status = TaskStatus.RUNNING
-                inflight.add(asyncio.create_task(exec_and_signal(t)))
-            if not inflight:
-                raise RuntimeError("deadlock: nothing ready, nothing running")
-            done_event.clear()
-            # 先非阻塞检查是否有已完成信号，避免丢事件
-            await asyncio.sleep(0)
-            if not any(f.done() for f in inflight):
-                await done_event.wait()
-            # 传播所有已完成任务的异常（含已出队的）
-            for f in inflight:
-                if f.done() and f.exception() is not None:
-                    raise f.exception()  # type: ignore[misc]
-            inflight = {f for f in inflight if not f.done()}
+        inflight: dict[asyncio.Task, Task] = {}
+        failed = asyncio.Event()
+        try:
+            while not graph.is_done():
+                reason_busy = any(t.kind is TaskKind.REASON for t in inflight.values())
+                for task in graph.ready():
+                    if task.kind is TaskKind.REASON:
+                        if reason_busy:
+                            continue
+                        reason_busy = True
+                    inflight[asyncio.create_task(self._exec(graph, task, failed))] = task
+                if not inflight:
+                    raise RuntimeError("deadlock: nothing ready, nothing running")
+                done, _ = await asyncio.wait(inflight, return_when=asyncio.FIRST_COMPLETED)
+                for job in done:
+                    job.result()
+                    del inflight[job]
+        finally:
+            await self._cancel_and_drain(list(inflight))
         return 0.0

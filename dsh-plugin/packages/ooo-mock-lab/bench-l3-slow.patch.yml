@@ -29,32 +29,38 @@
         agents: []
         dag:
           tracePath: dsh-ooo-l3-slow-trace.json
+          outputNode: synthesize
           nodes:
             - id: fetch-report
               name: 拉取财报
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 财报
             - id: fetch-announce
               name: 拉取公告
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 公告
             - id: fetch-news
               name: 拉取新闻
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 新闻
             - id: fetch-research
               name: 拉取研报
               kind: tool
+              effect: pure
               tool: fetch_data
               arguments:
                 topic: 研报
             - id: analyze-report
+              spawnTools: [fetch_data]
               name: 分析财报
               kind: reason
               prompt: 基于以下财报数据分析该公司的财务表现，给出 3-5 个要点。如果你认为需要竞争对手数据进行对标，可调用 fetch_data 工具获取。

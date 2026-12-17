@@ -19,21 +19,33 @@ kind: "package-reference"
     maxParallelToolCalls: 4
     dag:
       tracePath: /tmp/ooo-trace.json
+      outputNode: analyze
       nodes:
         - id: fetch
           name: fetch evidence
           kind: tool
           tool: registered_read_tool
+          effect: pure
           arguments: {}
         - id: analyze
           name: analyze evidence
           kind: reason
           prompt: Summarize the evidence.
+          useInput: true
+          spawnTools: [registered_read_tool]
           dependsOn: [fetch]
     agents: []
 ```
 
-工具必须已在宿主注册。REASON 只能派生图声明的工具集合中实际展示的工具。模型参数必须能解析为 JSON 对象；非法 JSON、数组、标量和未声明工具名会使节点失败，不派发该批派生调用。
+`outputNode` 必须指向末端 REASON。它发出工具调用时，最终回答来自最后一次续跑。整张图成功、trace 写入完成后，宿主只记录这条最终回答，追问能看到它。省略该字段保留早期仅写 trace 的行为。`useInput: true` 使本分支及其续跑获得触发消息。每次 REASON 经 `agent/request` 和 `prepareCall` 解析模型、推理设置与 `maxTokens`。
+
+### 工具与预算
+
+- 新配置在根工具上显式声明 `effect: pure`，在允许补查的 REASON 上声明 `spawnTools`。候选工具须为本分支已成功的静态祖先，且当前发起 Agent 可见。请求返回和实际派发前会复核。将 `spawnTools` 设为 `[]` 禁止补查。
+- 任何有前置依赖、声明了 `operationId`、标记为 `idempotent` 或 `irreversible` 的工具，其名称在全图禁止派生。显式操作 ID 在同一张图内唯一，映射为稳定的 `ooo:op:<id>` 调用 ID。跨进程去重和写入回滚需外部支持。
+- 为兼容早期实验，整张图都没有 `outputNode`、`effect`、`operationId` 和 `spawnTools` 时，默认根工具是可重复查询。旧配置接入有副作用的工具前必须补齐声明。运行时无法自行判断一个工具是否真的只读。
+- 解析模型参数时只接受 JSON 对象。默认每个分支最多续跑 8 层，全图最多增加 64 次工具调用。可用 `maxSpawnDepth` 和 `maxSpawnedCalls` 调整。超限、重复调用 ID、无效参数和违规调用导致整批拒绝。
+- 重复节点或业务操作 ID、环、未知依赖、非法输出节点在派发前失败。工具调用和结果按调用 ID、参数、节点 ID 配对。续跑保留原任务与分支证据。
 
 ## 调度与失败语义
 
@@ -61,14 +73,10 @@ node ./node_modules/typescript/bin/tsc -b packages/experimental/ooo-loop
 - `dag-inbox.spec.ts`：真实 Cordis 服务、Agent 驱动器/工厂、inbox 和已注册工具准入；模型响应使用确定性 fixture。
 - 其余 spec 保留对继承的串行循环的覆盖。
 
-这是源码级验证，不是已发布 Loader/CLI 的端到端认证，也不表示生产就绪。
+`review.spec.ts` 和 `hardening.spec.ts` 覆盖派生权限、续跑上下文、失败和取消、会话输出与调度扫描次数。构建宿主后运行 `node packages/experimental/ooo-loop/scripts/headless.mjs` 可检查模拟模型下的真实 CLI 加载和跨进程追问。真实缓存测试需单独启用。
 
-## 已知限制与延期工作
+## 已知限制
 
-DAG 路径仍是实验：模型请求绕过普通 prompt/request middleware，逐节点请求、响应、工具事件、用量与依赖变化还没有记录成可恢复的会话历史。日志记录触发输入和轮次边界；成功后生成的旁路 trace 保存文本结果。工具 additionalContexts、`concludesTurn` 与非文本输出尚未接入 DAG 推理；不要在此模式使用依赖这些能力的工具。
+完成后的会话可以追问。节点级请求历史、崩溃恢复、全图 token 硬上限和超时强制排空仍未实现。DAG 未复用完整的系统提示组装及 `agent/pre-step`，暂不支持依赖 `additionalContexts`、`concludesTurn` 或非文本结果的工具。
 
-尚无推测执行、读写冲突推断、结果暂存、外部原子提交、持久 DAG 恢复、节点/token 预算或强制超时排空。依赖就绪断言不是 CPU reorder buffer。DAG 配置没有暴露调度器的 effect 分类。重复 ID 会被图拒绝，但缺失依赖或环可能到运行时才暴露；有副作用的图应先在外部验证。每个 agent/run 应使用独立 trace 路径，父目录必须已存在。
-
-## 模型、Token 与缓存影响
-
-每个 REASON 都是独立请求，携带节点提示词、祖先结果和声明的工具 schema。更频繁的决策能提前派发后续工具，也增加模型调用和上下文成本，不保证命中相同前缀缓存。触发文本不会注入这些请求。应同时衡量端到端延迟、质量和 token，不以推理核利用率本身作为目标。
+每个 REASON 都会增加一次请求和上下文开销。标准会话 usage 对应最终回答。成功后写出的 trace 含文本结果和按节点记录的 `usageByNode`，提供方未返回用量时不填该项。不同请求的前缀缓存命中情况可能不同。trace 可能包含敏感内容，父目录须预先存在，每次运行应选择独立的私有路径。
