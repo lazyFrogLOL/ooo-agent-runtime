@@ -37,7 +37,7 @@ export async function pack(dir, { resident = false } = {}) {
   writeFileSync(join(work, 'index.js'), js)
   const manifest = {
     name: resident ? 'dsh-ooo' : 'dsh-ooo-local',
-    version: resident ? '0.0.1-alpha.17' : '0.0.1-alpha.12', type: 'module', main: 'index.js',
+    version: resident ? '0.0.1-alpha.20' : '0.0.1-alpha.12', type: 'module', main: 'index.js',
     private: true, license: 'MIT', engines: { dsh: range },
     peerDependencies: { '@deepseek-ai/dsh-llm': range, '@deepseek-ai/dsh-tools': range },
     dsh: { bundle: { patch: './cordis.patch.yml' } },

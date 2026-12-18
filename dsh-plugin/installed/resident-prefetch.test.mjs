@@ -135,7 +135,7 @@ function harness({network=true,decision='allow',cwd='/work',wait=false}={}) {
   async function foreground(tool=web(url),patch={}) {
     return hooks['tools/execute']({name:tool.name,arguments:tool.args,callId:'fg',agent,definition,signal,toolStep:true,...patch},async()=>'native')
   }
-  return {hooks,agent,user,controller,events,requests,jobs,begin,stream,foreground,cleanup}
+  return {hooks,definition,agent,user,controller,events,requests,jobs,begin,stream,foreground,cleanup}
 }
 test('a hit is scoped to one matching foreground request without changing model I/O', async () => {
   const h = harness()
@@ -146,10 +146,17 @@ test('a hit is scoped to one matching foreground request without changing model 
   assert.equal(await h.foreground(web(raw)),'native')
   assert.equal(await h.foreground(undefined,{agent:{id:'s'}}),'native')
   assert.equal(await h.foreground(undefined,{parent:{}}),'native')
-  assert.deepEqual((await h.foreground()).value,payload(url))
+  const result=await h.foreground()
+  assert.deepEqual(result.value,payload(url))
+  const exec={callId:'fg',agent:h.agent,definition:h.definition}
+  result.content=[{type:'text',text:'verified'}]
+  const decision=await h.hooks['tools/post-execute'](exec,result,async()=>({kind:'accept'}))
+  assert.equal(decision.kind,'accept')
+  h.hooks['tools/result'](exec,result)
+  h.hooks['session/event'](h.agent.session,{type:'tool/result',data:{turn:1,message:{...result,toolCallId:'fg'}}})
   assert.equal(await h.foreground(),'native')
   await h.cleanup()
-  assert.deepEqual(h.events.map(e=>e.event),['start','ready','hit'])
+  assert.deepEqual(h.events.map(e=>e.event),['start','ready','hit','commit'])
   assert.ok(!JSON.stringify(h.events).includes(url))
   assert.equal(h.jobs.size,0)
 })
@@ -181,12 +188,16 @@ test('abort in flight or unload drains both slots, without launching other candi
     assert.equal(await h.foreground(),'native')
   }
 })
-test('only the matching committed read unlocks a dynamic public lookup', async () => {
-  const h = harness()
+test('only the matching committed read unlocks a dynamic public lookup', async t => {
+  const cwd=await realpath(await mkdtemp(join(tmpdir(),'ooo-doc-')))
+  t.after(()=>rm(cwd,{recursive:true,force:true}))
+  await writeFile(join(cwd,'package.json'),'{"dependencies":{"ajv":"8.20.0"}}')
+  const h = harness({cwd})
   await h.begin(dynamic)
   await h.stream()
   const commit = id => {
     const data = receipt('{"dependencies":{"ajv":"8.20.0"}}')
+    data.meta.path=join(cwd,'package.json')
     data.turn=1
     data.message.toolCallId=id
     h.hooks['session/event'](h.agent.session,{type:'tool/result',data})
@@ -197,6 +208,7 @@ test('only the matching committed read unlocks a dynamic public lookup', async (
   await h.foreground({name:'read',args:{file_path:'package.json'}})
   commit('fg')
   await h.stream()
+  await Promise.all([...h.jobs.values()].map(j=>j.done))
   assert.equal(h.requests.length,1)
   assert.deepEqual((await h.foreground()).value,payload(url))
   await h.cleanup()
@@ -273,4 +285,97 @@ test('a fresh lookup skips both explicit and manifest-derived web requests', asy
     assert.equal(h.requests.length,0)
     await h.cleanup()
   }
+})
+
+test('committed manifests bind identity, content, epoch and path through final use', async t=>{
+  const cwd=await realpath(await mkdtemp(join(tmpdir(),'ooo-source-')))
+  t.after(()=>rm(cwd,{recursive:true,force:true}))
+  const file=join(cwd,'package.json')
+  const body='{"dependencies":{"ajv":"8.20.0"}}'
+  for (const mode of ['forged','path','write','shell','replace','reject','change-at-commit']) {
+    await writeFile(file,body)
+    const h=harness({cwd})
+    await h.begin(dynamic)
+    await h.stream()
+    await h.foreground({name:'read',args:{file_path:'package.json'}},{callId:'parent'})
+    const data=receipt(mode==='forged'?body.replace('20','21'):body)
+    data.meta.path=mode==='path'?join(cwd,'other/package.json'):file
+    data.turn=1
+    data.message.toolCallId='parent'
+    h.hooks['session/event'](h.agent.session,{type:'tool/result',data})
+    if (mode==='shell') await h.foreground({name:'bash',args:{command:'true'}})
+    await h.stream([{type:'block-end',block:{type:'tool-call',name:'web_fetch',arguments:JSON.stringify({url})}}])
+    await Promise.all([...h.jobs.values()].map(j=>j.done))
+    if (['path','forged','shell'].includes(mode)) {
+      assert.equal(h.requests.length,0,mode)
+      assert.equal(h.events.filter(e=>e.event==='start').length,0,mode)
+    } else {
+      assert.equal(h.requests.length,1,mode)
+      assert.equal(h.events[0].parentId,'parent')
+      if (mode==='write') {
+        await writeFile(file,body.replace('20','21'))
+        assert.equal(await h.foreground(),'native')
+      } else {
+        const result=await h.foreground()
+        const exec={agent:h.agent,definition:h.definition,callId:'fg'}
+        result.content=[{type:'text',text:'ok'}]
+        if (mode==='change-at-commit') await writeFile(file,body+' ')
+        if (mode==='replace') result.value.body.content='forged'
+        const post=await h.hooks['tools/post-execute'](exec,result,async()=>({kind:mode==='reject'?'block':'accept'}))
+        assert.equal(post.kind,'block',mode)
+        h.hooks['session/event'](h.agent.session,{type:'tool/result',data:{turn:1,message:{toolCallId:'fg',isError:true}}})
+        assert.ok(h.events.some(e=>e.event==='reject'))
+      }
+    }
+    await h.cleanup()
+    assert.ok(!h.events.some(e=>e.event==='commit'))
+  }
+})
+
+test('shadow predictions do not execute I/O, even when both grep blocks stream',async t=>{
+  const cwd=await realpath(await mkdtemp(join(tmpdir(),'ooo-scopes-')))
+  t.after(()=>rm(cwd,{recursive:true,force:true}))
+  const h=harness({cwd})
+  await h.begin('请在 a.ts 和 b.ts 中搜索 startJob。')
+  const files=['a.ts','b.ts']
+  for (const path of files) await writeFile(join(cwd,path),'startJob()')
+  await h.stream(files.map(path=>({type:'block-end',block:{type:'tool-call',name:'grep',arguments:JSON.stringify({path,pattern:'startJob'})}})))
+  assert.equal(h.requests.length,0)
+  assert.deepEqual(h.events.map(e=>e.event),['shadow','shadow'])
+  await h.cleanup()
+  assert.equal(h.events.filter(e=>e.event==='unobserved').length,2)
+  assert.ok(!JSON.stringify(h.events).includes('a.ts'))
+})
+
+test('a second agent in the same workspace revokes a previous local read',async t=>{
+  const cwd=await realpath(await mkdtemp(join(tmpdir(),'ooo-revoke-')))
+  t.after(()=>rm(cwd,{recursive:true,force:true}))
+  await writeFile(join(cwd,'lib.ts'),'hello\n')
+  const h=harness({cwd})
+  await h.begin(local)
+  await h.stream()
+  await Promise.all([...h.jobs.values()].map(j=>j.done))
+  await setImmediate()
+  assert.ok(h.events.some(e=>e.event==='ready'))
+  const other={session:{id:'other',header:{}},id:'other'}
+  assert.equal(await h.foreground({name:'edit',args:{file_path:'lib.ts'}},{agent:other}),'native')
+  assert.equal(await h.foreground(search),'native')
+  await h.cleanup()
+  assert.equal(h.events.filter(e=>e.event==='commit').length,0)
+})
+
+test('a cancelled network job cannot supply a later foreground receipt',async()=>{
+  const h=harness({wait:true})
+  await h.begin()
+  await h.stream()
+  assert.equal(h.jobs.size,1)
+  const [job]=h.jobs.values()
+  job.cancel()
+  await job.done
+  await setImmediate()
+  assert.equal(await h.foreground(),'native')
+  await h.cleanup()
+  assert.equal(h.jobs.size,0)
+  assert.ok(h.events.some(e=>e.event==='discard'))
+  assert.ok(!h.events.some(e=>e.event==='hit'))
 })

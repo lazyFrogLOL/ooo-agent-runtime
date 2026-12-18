@@ -37,13 +37,21 @@ export async function digestInputs(cwd,inputs) {
 }
 
 export function testIntent(text,cwd,pins) {
-  if (!Array.isArray(pins) || !pins.length || !eligible(text) ||
-      /(?:暂不|取消|等我|先查|先读|前提|通过后|才可|待我|再做|再启动|执行前|复制|仿照|写出指令|样例|范例|日志|请看|转录|引用|指令如下|以下文字|练习|重跑|重新|复跑|再次|再跑|两次|多次|分别运行|每次|重复|再执行|先运行|执行后|以后|稍后|先做|先检查|确认后|等到|暂时|推迟|等我|批准|许可|禁止|除外|考虑|转发|报告说|复述|命令行示例|代码块|后台|修改|写入|删除|安装|部署|变更|忽略|不要|结束后|\b(?:then|repeat|again|rerun|once more|background|later|confirm|example)\b|["“”「」<>|&;$])/iu.test(text)) return
+  if (!Array.isArray(pins) || pins.length>32 || !pins.length || !eligible(text) ||
+      /(?:暂不|取消|等我|先修|修复|修好|修完|更新后|再测|条件|先查|先读|前提|通过后|才可|待我|再做|再启动|执行前|复制|仿照|写出指令|样例|范例|日志|请看|转录|引用|指令如下|以下文字|练习|重跑|重新|复跑|再次|再跑|两次|多次|分别运行|每次|重复|再执行|先运行|执行后|以后|稍后|先做|先检查|确认后|等到|暂时|推迟|等我|批准|许可|禁止|除外|考虑|转发|报告说|复述|命令行示例|代码块|后台|修改|写入|删除|安装|部署|变更|忽略|不要|结束后|\b(?:then|repeat|again|rerun|once more|background|later|confirm|example)\b|["“”「」<>|&;$])/iu.test(text)) return
   const matches=[]
   for (const pin of pins.slice(0,32)) {
     if (!pin || pin.cwd!==cwd || !testCommand(pin.command) ||
         !Number.isSafeInteger(pin.timeoutMs) || pin.timeoutMs<5000 || pin.timeoutMs>300000 ||
         !/^[0-9a-f]{64}$/.test(pin.sha256) || !Array.isArray(pin.inputs)) continue
+    // Resolve names only in the trusted profile. Never interpolate a suffix.
+    if (typeof pin.action==='string' && /^[\p{Script=Han}]{2,12}(?:回归|测试)$/u.test(pin.action)
+      && text.split(pin.action).length===2 && !text.includes(pin.command)
+      && text.split(/[。！？\n]/u).some(s=>new RegExp('^(?:同时，?|另)?(?:请|请帮我|帮我)?(?:运行|执行|跑)一(?:次|遍)'+pin.action+'$','u').test(s.trim()))
+      && !/超时|timeout|前台|附加|命令|改为|替换|参数|[?？]/iu.test(text)) {
+      matches.push(pin)
+      continue
+    }
     const parts=text.split(pin.command)
     if (parts.length!==2) continue
     // A stand-alone affirmative clause with an explicit one-run limit.

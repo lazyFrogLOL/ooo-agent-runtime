@@ -82,7 +82,7 @@ test('pin detects edits, additions and links and rejects empty or external scope
 })
 
 // Keep the SDK tool boundary, policy gate and job termination observable.
-async function host(t,{decision='allow',change={},hold=false}={}) {
+async function host(t,{decision='allow',change={},hold=false,jobs=false}={}) {
   const {cwd,file,sha256}=await fixture(t)
   const events=[],calls=[],hooks={},controller=new AbortController()
   const signal=controller.signal
@@ -91,7 +91,15 @@ async function host(t,{decision='allow',change={},hold=false}={}) {
   let unload,release,started
   const block=new Promise(resolve=>{release=resolve})
   const dispatched=new Promise(resolve=>{started=resolve})
+  const tasks=[]
   const ctx={
+    jobs:{start({run,owner}) {
+      assert.equal(owner,agent.id)
+      const parts=[]
+      const task=run({append:text=>parts.push(text)})
+      tasks.push({...task,parts})
+      return 'ooo-result'
+    }},
     on(n,h){hooks[n]=h},
     emit(_,e){events.push(e)},
     effect(fn){unload=fn()},
@@ -116,8 +124,8 @@ async function host(t,{decision='allow',change={},hold=false}={}) {
       }
     }
   }
-  attachPrefetch(ctx,()=>true,true,[{...pin,cwd,sha256}])
-  const user={id:'u',role:'user',source:{kind:'user'},content:[{type:'text',text:prompt}]}
+  attachPrefetch(ctx,()=>true,true,[{...pin,cwd,sha256,allowBackground:jobs,action:'项目回归'}])
+  const user={id:'u',role:'user',source:{kind:'user'},content:[{type:'text',text:jobs?'请跑一次项目回归。':prompt}]}
   async function start(visible=true) {
     await hooks['agent/pre-step']({agent,turn:1,step:1,signal,messages:[user]},async()=>({kind:'enter'}))
     const request={signal,sessionId:'s',messages:[user],tools:visible?[{name:'bash'}]:[]}
@@ -126,7 +134,7 @@ async function host(t,{decision='allow',change={},hold=false}={}) {
   const foreground=(extra={})=>hooks['tools/execute']({agent,callId:'fg',name:'bash',
     arguments:{command},definition,signal,toolStep:true,...extra},async()=>'native')
   t.after(unload)
-  return {events,calls,file,start,foreground,unload,dispatched,release,controller}
+  return {hooks,agent,definition,tasks,events,calls,file,start,foreground,unload,dispatched,release,controller}
 }
 
 test('two real requests share one in-flight execution then reuse the verified receipt', async t => {
@@ -215,4 +223,39 @@ test('reads preserve a verified receipt, but even a potential writer invalidates
   await assert.rejects(h.foreground({callId:'third'}),/already started/)
   assert.equal(h.calls.length,1)
   assert.equal(h.events.filter(e=>e.event==='reuse').length,1)
+})
+
+test('a background handle cannot release output before acceptance, after rejection or after cancellation',async t=>{
+  for (const mode of ['approved','reject','cancel','edit','dispose']) {
+    const h=await host(t,{hold:true,jobs:true})
+    await h.start()
+    await h.dispatched
+    const exec={agent:h.agent,definition:h.definition,callId:'fg',arguments:{command,run_in_background:true}}
+    const result=await h.foreground(exec)
+    assert.deepEqual(result.value.kind,'background')
+    const task=h.tasks[0]
+    assert.deepEqual(task.parts,[])
+    result.content=[{type:'text',text:'started background job ooo-result'}]
+    const decision=await h.hooks['tools/post-execute'](exec,result,async()=>({kind:mode==='reject'?'block':'accept'}))
+    assert.equal(decision.kind,mode==='reject'?'block':'accept')
+    if (mode==='dispose') await h.unload()
+    else {
+      h.hooks['tools/result'](exec,result)
+      h.hooks['session/event'](h.agent.session,{type:'tool/result',data:{turn:1,message:{
+        content:result.content,toolCallId:'fg',isError:mode==='reject'}}})
+      if (mode==='cancel') task.cancel()
+      if (mode==='edit') await writeFile(h.file,'// edited')
+      h.release()
+    }
+    const outcome=await task.done
+    if (mode==='approved') {
+      assert.equal(outcome.exitCode,0)
+      assert.ok(task.parts.join('').includes('node:test passed=38'))
+    } else {
+      assert.notEqual(outcome.status,'completed')
+      assert.deepEqual(task.parts,[])
+    }
+    assert.equal(h.calls.length,1)
+    assert.equal(h.events.filter(e=>e.event==='delivered').length,Number(mode==='approved'))
+  }
 })

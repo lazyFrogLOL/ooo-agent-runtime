@@ -24,6 +24,29 @@ export function apply(ctx,c) {
   // Replace provider I/O only. Tool definitions, execution and ordered commits
   // come from the installed SDK. There is no key in the child environment.
   const fake = async function*(req,next) {
+    if (req.sessionId?.startsWith('test-history')) {
+      const index=req.messages.filter(m=>m.role==='assistant').length
+      const block=index>=2?{type:'text',text:'done'}:
+        {type:'tool-call',id:'call_history_'+index,name:'grep',arguments:JSON.stringify({path:index?'b.json':'a.json',pattern:'exampleId'})}
+      yield {type:'block-start',index:0,blockType:block.type}
+      yield {type:'block-end',index:0,block}
+      yield {type:'finish',reason:{kind:index>=2?'stop':'tool-calls'}}
+      return
+    }
+    if (['test-background','test-narrow'].includes(req.sessionId)) {
+      const index=req.messages.filter(m=>m.role==='assistant').length
+      const bg=req.sessionId==='test-background'
+      const job_id=JSON.stringify(req.messages).match(/started background job ([a-z0-9-]+)/)?.[1]
+      const name=bg ? (index===0?'bash':'job_output') : 'grep'
+      const args=bg ? (index===0?{command:c.command,run_in_background:true,description:'Background test'}:{job_id,wait:true}):
+        {path:'b.json',pattern:index===0?'sample':'sampleFinal'}
+      const block=index>=2?{type:'text',text:'done'}:
+        {type:'tool-call',id:'call_seq_'+index,name,arguments:JSON.stringify(args)}
+      yield {type:'block-start',index:0,blockType:block.type}
+      yield {type:'block-end',index:0,block}
+      yield {type:'finish',reason:{kind:index>=2?'stop':'tool-calls'}}
+      return
+    }
     if (req.sessionId==='test-bash-repeat') {
       const index=req.messages.filter(m=>m.role==='assistant').length
       const block=index>=2?{type:'text',text:'done'}:
@@ -92,9 +115,9 @@ test('resident SDK keeps turns isolated, honors commands, denial, cancellation a
       "test('counter',()=>appendFileSync('started.txt','x'))",
     ].join('\n'))
     const sha256=await digestInputs(cwd,inputs)
-    const earlyTests=[{command,cwd,inputs,sha256,timeoutMs:15000}]
+    const earlyTests=[{command,cwd,inputs,sha256,action:"项目回归",allowBackground:true,timeoutMs:15000}]
     writeFileSync(overlay,JSON.stringify([{insert:[{id:'resident-observer',name,config:{log,command}}]},
-      {id:'ooo-resident',name:'dsh-ooo',config:{earlyTests}}]))
+      {id:'ooo-resident',name:'dsh-ooo',config:{earlyTests,history:'active'}}]))
     const child = spawn(cli,[...profile,'--patch',overlay],{cwd,env,stdio:'pipe'})
     const exited = once(child,'close')
     const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]()
@@ -178,6 +201,35 @@ test('resident SDK keeps turns isolated, honors commands, denial, cancellation a
       assert.equal(by('registered').length,turns+9)
       assert.deepEqual(by('registered'),by('removed'))
       assert.ok(!by('read').includes('test-alpha/denied.json'))
+      assert.equal(by('spec-commit').length,turns+2,JSON.stringify(trace.filter(x=>x.owner==='test-bash-repeat')))
+      writeFileSync(join(cwd,'b.json'),'sampleFinal\nsampleTwo\n')
+      await ask('test-narrow','请在 b.json 中搜索 sample。','')
+      const narrow=events.filter(e=>e.type==='tool/result').map(e=>e.data.message)
+      assert.equal(narrow.length,2)
+      assert.match(JSON.stringify(narrow[1]),/sampleFinal/)
+      assert.doesNotMatch(JSON.stringify(narrow[1]),/sampleTwo/)
+      await ask('test-background','请跑一遍项目回归。','')
+      const bg=events.filter(e=>e.type==='tool/result').map(e=>e.data.message)
+      const extra=readFileSync(log,'utf8').trim().split('\n').map(l=>JSON.parse(l)).slice(trace.length)
+      assert.ok(extra.some(e=>e.event==='spec-subset'),JSON.stringify(extra))
+      assert.equal(bg.length,2,JSON.stringify(bg))
+      assert.match(JSON.stringify(bg[0]),/started background job ooo-/)
+      assert.match(JSON.stringify(bg[1]),/exitCode=0/,JSON.stringify(extra))
+      assert.equal(readFileSync(join(cwd,'started.txt'),'utf8'),'xx')
+      assert.equal(extra.filter(e=>e.event==='registered' && e.id.startsWith('bash-')).length,1)
+      assert.equal(extra.filter(e=>e.event==='spec-delivered').length,1)
+      for (let i=1;i<=3;i++) {
+        await ask('test-history-'+i,'请在 a.json 和 b.json 中搜索 exampleId。','')
+        const result=events.filter(e=>e.type==='tool/result').map(e=>e.data.message)
+        assert.equal(result.length,2)
+        assert.ok(result.every(x=>!x.isError))
+      }
+      const learned=readFileSync(log,'utf8').trim().split('\n').map(l=>JSON.parse(l)).filter(e=>e.owner?.startsWith('test-history'))
+      assert.ok(learned.some(e=>e.event==='spec-observed'),JSON.stringify(learned))
+      assert.ok(learned.some(e=>e.event==='spec-rank' && e.owner==='test-history-3'),JSON.stringify(learned))
+      assert.ok(!learned.some(e=>e.event==='spec-start' && e.owner==='test-history-1'))
+      assert.ok(!learned.some(e=>e.event==='spec-start' && e.owner==='test-history-2'),JSON.stringify(learned))
+      assert.ok(learned.some(e=>e.event==='spec-commit' && e.owner==='test-history-3'),JSON.stringify(learned))
       await rpc('shutdown',{})
     } finally {
       child.stdin.end()
