@@ -7,25 +7,45 @@ import { createInterface } from 'node:readline'
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { pack } from './pack.mjs'
+import { pack, residentVersions } from './pack.mjs'
 
 const cli = process.env.OOO_DSH_BIN || '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
 const observer = `
 import {appendFileSync} from 'node:fs'
 export const name = 'resident-test'
-export const inject = ['jobs','tools','commands']
+export const inject = ['jobs','tools','commands','llm']
 export function apply(ctx,c) {
   const log = (event,owner,id) => appendFileSync(c.log,JSON.stringify({event,owner,id})+'\\n')
   ctx.jobs.events.subscribe({owners:'scope'},e => {
     if (['registered','removed'].includes(e.type)) log(e.type,e.job.owner,e.job.id)
   })
-  ctx.tools.guard(e => e.arguments.file_path === 'denied.json' ? 'blocked for offline test' : undefined)
+  ctx.on('ooo/prefetch',e => log('spec-'+e.event,e.session,e.tool))
+  // Replace provider I/O only. Tool definitions, execution and ordered commits
+  // come from the installed SDK. There is no key in the child environment.
+  const fake = async function*(req,next) {
+    if (!req.sessionId?.startsWith('test-transparent')) return yield* next()
+    const round = req.messages.filter(m => m.source?.kind === 'user').length
+    const second = req.messages.at(-1).role !== 'user'
+    const block = second ? {type:'text',text:'done'} :
+      {type:'tool-call',id:'call_grep_'+round,name:'grep',arguments:JSON.stringify({path:'b.json',pattern:'sample'})}
+    yield {type:'block-start',index:0,blockType:block.type}
+    yield {type:'block-end',index:0,block}
+    yield {type:'finish',reason:{kind:second?'stop':'tool-calls'}}
+  }
+  ctx.tools.guard(e => {
+    if (e.arguments.file_path === 'denied.json') return 'blocked for offline test'
+    if (e.name === 'grep' && e.agent.id === 'test-transparent-denied' && e.toolStep)
+      return 'foreground blocked for offline test'
+    if (e.name === 'grep' && e.agent.id === 'test-transparent-fallback' && !e.toolStep)
+      return 'speculative call blocked for offline test'
+  })
   ctx.on('tools/execute',async (e,next) => {
     log('read',e.agent.id,e.arguments.file_path)
     if (e.arguments.file_path === 'cancel.json') e.agent.cancel({kind:'user'})
     return next()
   })
   ctx.on('agent/pre-step',async (e,next) => {
+    if (e.agent.id === 'test-transparent' && e.step === 1 && e.turn === 1) ctx.on('llm/stream',fake)
     if (e.agent.id === 'test-command' && e.turn === 1 && e.step === 1) {
       const r = await ctx.commands.execute(e.agent,'/ooo 读取 b.json。只返回 JSON v=起点#/v。',[],e.signal)
       if (r) log('command',e.agent.id,'ooo')
@@ -44,7 +64,9 @@ test('resident SDK keeps turns isolated, honors commands, denial, cancellation a
     for (const v of ['a','b','cancel','denied']) writeFileSync(join(cwd,v+'.json'),JSON.stringify({v}))
     const env = { PATH:process.env.PATH, HOME:root, TMPDIR:root, DSH_HOME:join(root,'dsh'), LANG:'en_US.UTF-8' }
     const run = (...args) => execFileSync(cli,args,{env,cwd,encoding:'utf8',stdio:'pipe',timeout:30000})
-    assert.equal(run('--version').trim(),'0.3.0-rc.3')
+    const version = run('--version').trim()
+    assert.ok(residentVersions.includes(version),'Unsupported Harness '+version)
+    t.diagnostic('Harness '+version)
     const profile = ['--profile','test-ooo']
     run(...profile,'--from-default-profile','sdk','--dump-config')
     run('plugin',...profile,'add',await pack(root,{resident:true}),'--offline','--ignore-scripts')
@@ -75,9 +97,9 @@ test('resident SDK keeps turns isolated, honors commands, denial, cancellation a
         return reply.result
       }
     }
-    async function ask(sessionId,text) {
+    async function ask(sessionId,text,prefix='/ooo ') {
       events.length = 0
-      await rpc('session/query',{sessionId,contentBlocks:[{type:'text',text:'/ooo '+text}]})
+      await rpc('session/query',{sessionId,contentBlocks:[{type:'text',text:prefix+text}]})
       await rpc('session/wait',{sessionId})
       return events.filter(e => e.type === 'assistant/message').map(e => e.data.message.content[0].text)
     }
@@ -99,10 +121,33 @@ test('resident SDK keeps turns isolated, honors commands, denial, cancellation a
       const replies = await ask('test-command','help')
       assert.equal(replies.length,2)
       assert.equal(replies[1],'{"v":"b"}')
+      const ordinary = '请在 b.json 中搜索 sample。'
+      const grep = async (id,round = 1) => {
+        await ask(id,ordinary,'')
+        const results = events.filter(e => e.type === 'tool/result')
+        assert.deepEqual(results.map(e => e.data.message.toolCallId),['call_grep_'+round])
+        return results[0].data.message
+      }
+      const turns = Number(process.env.OOO_STRESS_TURNS ?? 3)
+      assert.ok(Number.isInteger(turns) && turns>=3 && turns<=150)
+      for (let turn = 1; turn <= turns; ++turn) {
+        writeFileSync(join(cwd,'b.json'),JSON.stringify({v:'sample-'+turn}))
+        const result = await grep('test-transparent',turn)
+        assert.equal(result.isError,false)
+        assert.ok(JSON.stringify(result.content).includes('sample-'+turn))
+      }
+      const denied = await grep('test-transparent-denied')
+      assert.equal(denied.isError,true)
+      assert.ok(!JSON.stringify(denied.content).includes('sample-'+turns))
+      const fallback = await grep('test-transparent-fallback')
+      assert.equal(fallback.isError,false)
+      assert.ok(JSON.stringify(fallback.content).includes('sample-'+turns))
       const trace = readFileSync(log,'utf8').trim().split('\n').map(l => JSON.parse(l))
       const by = type => trace.filter(e => e.event === type).map(e => e.owner+'/'+e.id).sort()
       assert.deepEqual(by('command'),['test-command/ooo'])
-      assert.equal(by('registered').length,6)
+      assert.equal(by('spec-start').length,turns+2)
+      assert.deepEqual(by('spec-hit'),Array(turns).fill('test-transparent/grep'))
+      assert.equal(by('registered').length,turns+8)
       assert.deepEqual(by('registered'),by('removed'))
       assert.ok(!by('read').includes('test-alpha/denied.json'))
       await rpc('shutdown',{})

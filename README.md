@@ -17,7 +17,15 @@ OOO 在 DeepSeek Harness 上实现了按依赖调度的 Agent 运行时。等待
 
 ### 常驻会话插件
 
-在 macOS 上使用 DeepSeek Harness 0.3.0-rc.3，可安装独立的 [常驻插件](dsh-plugin/installed/RESIDENT.md)。同一个会话中，普通消息走宿主原生循环，以 `/ooo` 开头的结构化查询复用宿主的只读工具和后台任务。入口限定为单条依赖链和最多三个独立查询。下例直接按回执路径取值，无需模型生成答案。运行数据和失败样本见[常驻插件与原生对照](docs/OOO-常驻插件实测.md)。
+macOS 上的 DeepSeek Harness 0.3.0-rc.3 和 0.3.0-rc.4 可以加载 [常驻插件](dsh-plugin/installed/RESIDENT.md)。安装后，直接输入普通中文即可试用透明预取。模型继续使用原生循环，插件可以在模型生成工具调用时提前做少量只读查询。只有模型实际发起相同调用且宿主允许时，结果才会进入会话。
+
+```text
+请在线核对 npm 官方注册表里 ajv@8.20.0 和 ipaddr.js@2.5.0 的发布信息，给出两个包的文件数。
+```
+
+**默认会提前联网**，限符合规则的固定版本 npm 元数据和固定提交的 GitHub 原文。请求有可能未被模型使用。可[关闭联网或整个预取](dsh-plugin/installed/RESIDENT.md#控制预取)。本轮[同文实测](docs/OOO-透明预取实测.md)分别记录前台工具等待和总耗时。长时间运行的 Shell 命令仍由原生模型发起。
+
+也可明确使用 `/ooo` 查询单条依赖链和最多三个独立输入。下例直接按回执路径取值，无需模型生成答案。此入口的[上一版对照](docs/OOO-常驻插件实测.md)使用了不同提示词。
 
 ```text
 /ooo 读取 package.json。另查 glob *.json。只返回 JSON name=起点#/name，files=另查1#/count。

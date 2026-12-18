@@ -2,6 +2,7 @@
 import { createUserMessage, isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import { runReasonNode } from '../packages/ooo-loop/src/dag.ts'
 import { help, plan, project, Rejected, requireThat } from './resident-plan.mjs'
+import { attachPrefetch } from './prefetch.mjs'
 import { collect, nativeReader } from './resident-tools.mjs'
 
 export const name = 'ooo-resident'
@@ -21,7 +22,8 @@ const instruction = [
   '例如版本字段返回 {"v":"/version"}，数组中首项名称使用 /items/0/name。不能唯一确定时填 null。',
 ].join('\n')
 
-export function apply(ctx) {
+export function apply(ctx, settings) {
+  if (settings?.prefetch !== false) attachPrefetch(ctx,isAgentLoopRequest,settings?.networkPrefetch !== false)
   const pending = new WeakMap()
   const lifetime = new AbortController()
   ctx.effect(() => () => lifetime.abort())

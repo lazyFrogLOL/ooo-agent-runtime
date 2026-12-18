@@ -4,13 +4,14 @@ import { existsSync, mkdirSync, realpathSync, readdirSync, readFileSync, writeFi
 import { join, resolve } from 'node:path'
 
 export const versions = ['0.3.0-rc.2', '0.3.0-rc.3']
+export const residentVersions = ['0.3.0-rc.3', '0.3.0-rc.4']
 const compatible = versions.join(' || ')
 const here = import.meta.dirname
 const root = resolve(here, '../..')
 const host = join(root, '.ooo/host')
 
 export async function pack(dir, { resident = false } = {}) {
-  const range = resident ? '0.3.0-rc.3' : compatible
+  const range = resident ? residentVersions.join(' || ') : compatible
   const work = join(dir, 'bundle')
   mkdirSync(work)
   const modules = join(host, 'packages/experimental/ooo-loop/node_modules')
@@ -36,7 +37,7 @@ export async function pack(dir, { resident = false } = {}) {
   writeFileSync(join(work, 'index.js'), js)
   const manifest = {
     name: resident ? 'dsh-ooo' : 'dsh-ooo-local',
-    version: resident ? '0.0.1-alpha.14' : '0.0.1-alpha.12', type: 'module', main: 'index.js',
+    version: resident ? '0.0.1-alpha.16' : '0.0.1-alpha.12', type: 'module', main: 'index.js',
     private: true, license: 'MIT', engines: { dsh: range },
     peerDependencies: { '@deepseek-ai/dsh-llm': range, '@deepseek-ai/dsh-tools': range },
     dsh: { bundle: { patch: './cordis.patch.yml' } },
