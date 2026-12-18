@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>DeepSeek Harness · 离线时间回放</title>
+<style>
+*{box-sizing:border-box}body{color:#192e38;background:#fafaf7;margin:0;font:15px/1.65 system-ui,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1140px;margin:auto;padding:44px 34px 80px}header{border-top:5px solid #183b47;padding-top:22px}
+header div,small,.sub,footer{color:#536770}header div{font-size:13px;letter-spacing:1px}
+h1,h2,p{margin:0 0 12px}h1{font-size:clamp(26px,4.6vw,44px);letter-spacing:-1.2px}
+h2{font-size:22px;margin-top:28px}b,strong{color:#063f46}section{border-top:1px solid #bccbca;margin-top:30px}
+.controls, .summary,.keys{display:flex;gap:16px 28px;flex-wrap:wrap;align-items:center}
+.controls{margin:20px 0;padding:15px 0;border-block:1px solid #c2cecc}
+label{display:flex;gap:8px;align-items:center}input,select,button{font:inherit;color:#173f49}
+select,input[type=number]{border-radius:5px;padding:5px 8px;border:1px solid #bbcaca;background:#fff;max-width:100%}
+input[type=number]{width:72px}input{accent-color:#055f61}.summary{align-items:start;justify-content:space-between;color:#526871}
+.summary b{display:block;font-size:clamp(23px,3vw,32px);font-weight:650;line-height:1.4}.sub{font-size:14px}
+#stack{height:28px;display:flex;overflow:hidden;margin:12px 0 16px;border-radius:3px}
+.keys{gap:6px 20px}.dot{display:inline-block;height:10px;width:10px;margin-right:6px;border-radius:2px}
+.scroll{overflow:auto}table{border-collapse:collapse;text-align:right;width:100%;font-size:14px;white-space:nowrap}
+td,th{padding:10px 11px;border-bottom:1px solid #d4dfdc}th{font-weight:500;color:#586b72}
+td:first-child,th:first-child{text-align:left}td:first-child{padding-left:6px}tr.active{background:#ddede8}button{padding:0;text-align:left;background:none;border:0;cursor:pointer;font-weight:550}
+tr:hover{background:#eff4f0}button:hover,button:focus{text-decoration:underline}
+#explain{padding:16px;background:#e9f0ee;margin:14px 0 0;border-left:3px solid #217a70}
+.bar{background:#e2eae8;display:inline-block;width:110px;vertical-align:middle;margin-right:12px;border-radius:2px}
+.bar i{display:block;height:9px;background:#17786f}.yes{color:#106458;font-weight:650}.list{max-height:435px}
+.list th{position:sticky;top:0;background:#f3f5f3}.head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+footer{border-top:1px solid #c6d3d2;padding-top:20px;margin-top:26px;font-size:14px}
+@media(max-width:650px){main{padding:20px 16px 40px}.controls,.summary{gap:10px 15px}.summary>div{width:45%}td,th{padding:9px 6px}.bar{width:53px}.keys{font-size:13px}h2{font-size:19px}}
+</style>
+<main>
+<header><div>OOO AGENT RUNTIME　 /　 DEEPSEEK HARNESS　 /　 本地离线回放</div>
+<h1>哪些等待可以提前消化？</h1>
+<p id="line"></p><p class="sub">一个用户回合从开始计到正常结束。图表比较同一条原生轨迹在不同假设下的变化，各行有重叠，不能相加。回放未执行历史命令、读取任务原文件或调用模型。</p></header>
+<div class="controls">
+<label>样本<select id="cohort"><option value="all">全部用户回合</option><option value="withTools">有工具调用</option><option value="outside">剔除耗时最长的会话</option><option value="unique">相同指令只保留一条</option></select></label>
+<label>最少节省<input type="number" id="seconds" min="0" max="3600" value="5">秒</label>
+<label>且至少缩短<input type="number" id="percent" min="0" max="100" value="10">%</label>
+</div>
+<div class="summary" id="headline" aria-live="polite"></div>
+<section><h2>时间花在哪里</h2><div id="stack"></div><div id="keys" class="keys"></div><p class="sub" id="imbalance"></p></section>
+<section><h2>如果改变执行方式</h2><p class="sub">点击一行查看前提和逐回合数据。条形长度按本表最大值缩放。达标同时满足两个门槛。累计缩短按总用时加权，中位数包含零收益回合。</p>
+<div class="scroll"><table><thead><tr><th>模拟方式</th><th>达标回合</th><th>涉及会话</th><th>累计可省</th><th>中位可省</th><th>累计缩短</th></tr></thead><tbody id="compare"></tbody></table></div>
+<div id="explain"></div></section>
+<section><div class="head"><h2 id="detail"></h2><label><input id="only" type="checkbox">只看达标</label></div>
+<div class="scroll list"><table><thead><tr><th>会话 / 回合</th><th>工具次数</th><th>原耗时</th><th>可省</th><th>缩短</th><th>模型阶段</th><th>命令占用</th><th>后台等待</th><th>代理等待</th><th>审批</th></tr></thead><tbody id="body"></tbody></table></div></section>
+<footer><p id="audit"></p><p>步骤起点到助手消息是模型阶段，含传输、重试与宿主开销。工具取前台占用区间的并集。命令只计进程与前台调用交叠部分。后台进程与其他工作重叠的时间不重复计入。保留轮询超时，按关联进程真正完成的时刻约束取回结果。</p>
+<p>此回放保留原始事件顺序。仅凭日志无法确认命令副作用、文件版本、选择图片的必要推理和答案正确性。模拟不含猜错、资源争用与校验成本。正常结束只表示运行状态。会话与回合序号仅在该样本内有意义。</p></footer>
+</main>
+<script>
+'use strict'
+const sample=__MINIMIZED_DATA__
+const $=id=>document.getElementById(id)
+const {rows,audit,heavy}=sample
+const rules=[
+ ['visible','已出现路径的本地读取','只计此前已出现路径的读文件或读图。路径出现不能证明文件版本相同，也无法确定模型会读取哪一部分。'],
+ ['reads','预知全部只读工具','在每步开始时准确预知随后成功的读取、查找和网络查询，只移动开头连续的合格工具。没有计算猜错、校验或隐私风险。'],
+ ['jobs','后台任务提前一步','把符合条件且排在首位的后台命令提前到本步模型请求开始，仅在最后取回结果时抵扣实际阻塞。'],
+ ['jobsBound','后台最多提前 120 秒，保留部分依赖','不早于上一次写入、其他命令、等待、不透明操作、失败或受限工具的结束。可跨过成功的只读工具，仍假设准确知道输入。'],
+ ['jobs120','后台最多提前 120 秒，放宽依赖','仅保留回合起点和目标命令自身的权限限制，假设上游数据可提前获得。该行用于量化依赖对结果的影响。'],
+ ['media','只提前带媒体标记的前台命令','仅移动命令文本含媒体标记的前台进程。标记来自关键词，可能只是目录名，无法证明实际业务或可安全执行。'],
+ ['short','全部候选每步最多提前 2 秒','和提前一步的假设相同，将每步可重叠的模型时间限制在 2 秒内。'],
+ ['capped','全部候选每步最多提前 10 秒','和提前一步的假设相同，将每步可重叠的模型时间限制在 10 秒内。'],
+ ['combined','全部候选提前一步','乐观情景。假设在模型生成调用前已准确知道参数，命令可以隔离执行。每步最多覆盖一次模型用时，不移动审批、写文件工具和轮询。Shell 内部仍可能包含写入。'],
+ ['barriers','提前一步，等待外部事件时清零','遇到人工审批或等待其他代理时，假设完成时刻固定，清除之前积累的提前量。用于检查外部事件对结果的影响。'],
+ ['predicted','直接附图，完整路径集合吻合','上一条前台命令或回执中可提取 1 至 4 个绝对图片路径。仅当它们和紧接着成功读图的路径集合完全一致时，才能省掉发起读图的模型往返。未扣误判成本。'],
+ ['signal','直接附图，有图片后缀提示','假设能在上一步带图片后缀的命令或回执中选对所需图片，并且原来只为发起读图而发生的模型往返可消除。仍保留实际读图和后续判断。'],
+ ['images','直接附图，预知所需图片','前台命令后，下一步只发出成功读图请求，且无文本答复、新消息、重试等。假设能选对图片并去掉该次模型往返，仍要读取并分析图片。'],
+ ['producer20','媒体相关进程本身快 20%','独立的敏感性试验。按关键词粗分，缩短对应进程耗时，后台只抵扣最后一次实际等待。需要优化产生结果的工具本身。'],
+ ['model10','模型阶段缩短 10%','独立的敏感性试验。把每一步从开始到助手消息的区间压缩 10%，包含网络和宿主时间，未假设某个具体模型能达到。']
+]
+let mode='combined'
+const sum=(a,k)=>a.reduce((v,r)=>v+(r[k]||0),0)
+const median=a=>{const b=a.slice().sort((x,y)=>x-y);return b.length?(b[Math.floor(b.length/2)]+b[Math.floor((b.length-1)/2)])/2:0}
+const pct=(n,t)=>t?(100*n/t).toFixed(2)+'%':'—'
+function time(x=0){
+ if(x<60000)return (x/1000).toFixed(x<1000?3:1)+' 秒'
+ const v=Math.round(x/1000)
+ return (v>=3600?Math.floor(v/3600)+' 时 ':'')+Math.floor(v%3600/60)+' 分 '+v%60+' 秒'
+}
+function key(r){return 'S'+String(r.session).padStart(2,'0')+' / T'+String(r.turn).padStart(2,'0')}
+const bySession=a=>new Set(a.map(r=>r.session)).size
+const count=rows.filter(r=>r.gate_hints||r.gate_scope||r.gate_search||r.gate_manifest||r.gate_test).length
+$('line').textContent=bySession(rows)+' 个会话，共 '+rows.length+' 个正常结束的用户回合。用插件规则检查首条指令，发现 '+count+' 个候选回合。以下数据均为离线推算。'
+$('audit').textContent='共扫描 '+audit.archives+' 份归档，排除 '+(audit.other_version||0)+' 份其他版本、'+(audit.subagent||0)+' 份子代理、'+(audit.seeded||0)+' 份派生会话。另有 '+(audit.direct_incomplete||0)+' 个用户回合未正常完成。文本去重忽略附件差别。'
+function draw(){
+ const choice=$('cohort').value
+ const a=rows.filter(r=>choice==='all'||(choice==='withTools'&&r.calls)||(choice==='outside'&&r.session!==heavy)||(choice==='unique'&&!r.repeat))
+ const min=Math.max(0,Number($('seconds').value))*1000
+ const ratio=Math.max(0,Number($('percent').value))
+ const hit=(r,k)=>r[k]>0&&r[k]>=min&&r[k]*100>=r.ms*ratio
+ const wall=sum(a,'ms'), item=rules.find(x=>x[0]===mode)
+ const shown=a.filter(r=>hit(r,mode))
+ $('headline').innerHTML=[[a.length+' / '+bySession(a),'回合数 / 会话数'],[time(wall),'原始累计耗时'],[shown.length+' / '+a.length,'所选情景达标回合'],[time(sum(a,mode)),'所选情景累计可省']].map(([v,l])=>'<div><b>'+v+'</b>'+l+'</div>').join('')
+ const parts=[['model','模型阶段','#174758'],['wall_running','命令占用前台','#18796f'],['wall_job_output','取回后台结果','#519c90'],['wall_wait_agent','等待其他代理','#cb832d'],['wall_approval','人工审批','#bb6c57']].map(([k,l,c])=>[sum(a,k),l,c])
+ parts.push([wall-parts.reduce((n,p)=>n+p[0],0),'其余工具与宿主','#a0abb2'])
+ $('stack').innerHTML=parts.map(([n,l,c])=>'<span style="background:'+c+';width:'+pct(n,wall)+'"></span>').join('')
+ $('keys').innerHTML=parts.map(([n,l,c])=>'<span><i class="dot" style="background:'+c+'"></i>'+l+' '+pct(n,wall)+' · '+time(n)+'</span>').join('')
+ $('imbalance').textContent='全样本中，最长会话占总时长 '+pct(sum(rows.filter(r=>r.session===heavy),'ms'),sum(rows,'ms'))+'，占取回后台结果时间 '+pct(sum(rows.filter(r=>r.session===heavy),'wall_job_output'),sum(rows,'wall_job_output'))+'。'
+ const top=Math.max(1,...rules.map(([k])=>sum(a,k)))
+ $('compare').innerHTML=rules.map(([k,title])=>{
+  const ok=a.filter(r=>hit(r,k)),delta=sum(a,k)
+  return '<tr class="'+(k===mode?'active':'')+'"><td><button type="button" data-mode="'+k+'" aria-pressed="'+(k===mode)+'">'+title+'</button></td><td>'+ok.length+' / '+a.length+'</td><td>'+bySession(ok)+'</td><td>'+time(delta)+'</td><td>'+time(median(a.map(r=>r[k])))+'</td><td><span class="bar"><i style="width:'+pct(delta,top)+'"></i></span>'+pct(delta,wall)+'</td></tr>'
+ }).join('')
+ $('explain').textContent=item[2]
+ $('detail').textContent=item[1]+' · 逐回合'
+ const list=($('only').checked?shown:a).slice().sort((a,b)=>b[mode]-a[mode])
+ $('body').innerHTML=list.map(r=>'<tr><td>'+key(r)+'</td><td>'+(r.calls||0)+'</td><td>'+time(r.ms)+'</td><td>'+time(r[mode])+'</td><td class="'+(hit(r,mode)?'yes':'')+'">'+pct(r[mode],r.ms)+'</td>'+['model','wall_running','wall_job_output','wall_wait_agent','wall_approval'].map(k=>'<td>'+time(r[k])+'</td>').join('')+'</tr>').join('')||'<tr><td colspan="10">没有达到门槛的回合</td></tr>'
+}
+$('compare').addEventListener('click',e=>{const b=e.target.closest('tr')?.querySelector('button');if(b){mode=b.dataset.mode;draw()}})
+for(const k of ['cohort','percent','seconds','only'])$(k).addEventListener('input',draw)
+draw()
+</script></html>
