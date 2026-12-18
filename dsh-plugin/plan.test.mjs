@@ -8,6 +8,8 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { fieldLookup, liteRoots, nextName } from './installed/lite-roots.mjs'
 import { startJob } from './installed/job.mjs'
+import { collect } from './installed/resident-tools.mjs'
+import { plan as residentPlan } from './installed/resident-plan.mjs'
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'ooo-plan-test-'))
@@ -625,3 +627,52 @@ if (process.env.OOO_TEST_INSTALLED === '1') {
     }
   })
 }
+
+test('resident starts dependent reads before the independent job settles', async () => {
+  const jobs = registry()
+  const spec = residentPlan('读取 a.json。另查 d.json。按 next 选择 b.json、c.json。只返回 JSON k=末项#/v。')
+  const slow = Promise.withResolvers()
+  const called = []
+  const rows = await collect(spec,async ({args}) => {
+    const file = args.file_path
+    called.push(file)
+    if (file === 'd.json') return slow.promise
+    if (file === 'a.json') return {next:'b'}
+    assert.equal(file,'b.json')
+    assert.ok(!jobs.log.includes('read'))
+    slow.resolve({v:9})
+    return {v:4}
+  },jobs,'agent1',AbortSignal.timeout(2000))
+  assert.equal(rows.get('第1层').v,4)
+  assert.equal(rows.get('另查1').v,9)
+  assert.equal(called.length,3)
+  assert.equal(jobs.log.at(-1),'remove')
+})
+
+test('resident drains the sibling on ambiguity, tool failure and user cancellation', async () => {
+  const spec = residentPlan('读取 a.json。另查 d.json。按 next 选择 b.json、c.json。只返回 JSON k=末项#/v。')
+  for (const mode of ['ambiguity','denied','cancel']) {
+    const jobs = registry()
+    const controller = new AbortController()
+    const gate = Promise.withResolvers()
+    const done = collect(spec,async ({args},signal) => {
+      if (args.file_path === 'd.json') {
+        gate.resolve()
+        if (mode === 'denied') throw Error('denied')
+      } else {
+        assert.equal(args.file_path,'a.json')
+        await gate.promise
+        if (mode === 'ambiguity') return {next:{b:1,c:1}}
+      }
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort',resolve,{once:true}))
+      jobs.log.push('drain')
+      signal.throwIfAborted()
+    },jobs,'agent1',controller.signal)
+    await gate.promise
+    if (mode === 'cancel') controller.abort()
+    await assert.rejects(done, /denied|aborted|唯一/)
+    assert.ok(jobs.log.includes('drain'))
+    assert.equal(jobs.log.at(-1),'remove')
+    assert.ok(!jobs.log.includes('read'))
+  }
+})

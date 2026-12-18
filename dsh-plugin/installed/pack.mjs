@@ -9,7 +9,8 @@ const here = import.meta.dirname
 const root = resolve(here, '../..')
 const host = join(root, '.ooo/host')
 
-export async function pack(dir) {
+export async function pack(dir, { resident = false } = {}) {
+  const range = resident ? '0.3.0-rc.3' : compatible
   const work = join(dir, 'bundle')
   mkdirSync(work)
   const modules = join(host, 'packages/experimental/ooo-loop/node_modules')
@@ -20,7 +21,7 @@ export async function pack(dir) {
   const { build } = createRequire(workspace.resolve('tsx'))('esbuild')
   const built = await build({
     absWorkingDir: root, tsconfigRaw: {},
-    entryPoints: [join(here, 'plugin.mjs')], outfile: join(work, 'index.js'),
+    entryPoints: [join(here, resident ? 'resident.mjs' : 'plugin.mjs')], outfile: join(work, 'index.js'),
     platform: 'node', target: 'node24', format: 'esm', bundle: true, write: false,
     external: ['@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-tools'], nodePaths: [modules],
     plugins: [{
@@ -34,14 +35,15 @@ export async function pack(dir) {
   if (js.includes('TOOL_RUNTIME_SCHEDULER')) throw Error('Unexpected legacy tool import')
   writeFileSync(join(work, 'index.js'), js)
   const manifest = {
-    name: 'dsh-ooo-local', version: '0.0.1-alpha.12', type: 'module', main: 'index.js',
-    private: true, license: 'MIT', engines: { dsh: compatible },
-    peerDependencies: { '@deepseek-ai/dsh-llm': compatible, '@deepseek-ai/dsh-tools': compatible },
+    name: resident ? 'dsh-ooo' : 'dsh-ooo-local',
+    version: resident ? '0.0.1-alpha.14' : '0.0.1-alpha.12', type: 'module', main: 'index.js',
+    private: true, license: 'MIT', engines: { dsh: range },
+    peerDependencies: { '@deepseek-ai/dsh-llm': range, '@deepseek-ai/dsh-tools': range },
     dsh: { bundle: { patch: './cordis.patch.yml' } },
   }
   writeFileSync(join(work, 'package.json'), JSON.stringify(manifest, null, 2))
   writeFileSync(join(work, 'cordis.patch.yml'), JSON.stringify([
-    { insert: [{ id: 'ooo-planner', name: manifest.name }] },
+    { insert: [{ id: resident ? 'ooo-resident' : 'ooo-planner', name: manifest.name }] },
   ]))
   const notices = [join(root, 'LICENSE'), join(host, 'LICENSE'), join(modules, 'zod/LICENSE')]
   const ajv = realpathSync(join(modules, 'ajv'))

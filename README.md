@@ -15,6 +15,14 @@ OOO 在 DeepSeek Harness 上实现了按依赖调度的 Agent 运行时。等待
 
 `demo` 演示静态图、动态追加查询、重启后追问。带 `--mock` 的代码审查会实际读取指定文件，使用脚本化回答验证流程，不评价代码质量。`check` 重建插件，运行 Python、Vitest、打包和 CLI 回归测试。这些离线检查均无需 API 密钥。
 
+### 常驻会话插件
+
+在 macOS 上使用 DeepSeek Harness 0.3.0-rc.3，可安装独立的 [常驻插件](dsh-plugin/installed/RESIDENT.md)。同一个会话中，普通消息走宿主原生循环，以 `/ooo` 开头的结构化查询复用宿主的只读工具和后台任务。入口限定为单条依赖链和最多三个独立查询。下例直接按回执路径取值，无需模型生成答案。运行数据和失败样本见[常驻插件与原生对照](docs/OOO-常驻插件实测.md)。
+
+```text
+/ooo 读取 package.json。另查 glob *.json。只返回 JSON name=起点#/name，files=另查1#/count。
+```
+
 ### 使用已安装的 DeepSeek Harness
 
 在 macOS 桌面版 `0.3.0-rc.2` 或 `0.3.0-rc.3` 附带的 CLI 上试用。每次创建隔离的 headless 配置，默认由本地规则选择原生 Agent Loop 或 OOO。仅在需要时离线安装来源适配器或规划器，退出时清理会话和原始轨迹。不会在桌面聊天窗口添加按钮。

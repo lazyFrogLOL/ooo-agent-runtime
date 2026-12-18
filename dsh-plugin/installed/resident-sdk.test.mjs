@@ -1,0 +1,114 @@
+// Opt in with OOO_TEST_INSTALLED=1 on the supported local release. No API key.
+import { once } from 'node:events'
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn, execFileSync } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { pack } from './pack.mjs'
+
+const cli = process.env.OOO_DSH_BIN || '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
+const observer = `
+import {appendFileSync} from 'node:fs'
+export const name = 'resident-test'
+export const inject = ['jobs','tools','commands']
+export function apply(ctx,c) {
+  const log = (event,owner,id) => appendFileSync(c.log,JSON.stringify({event,owner,id})+'\\n')
+  ctx.jobs.events.subscribe({owners:'scope'},e => {
+    if (['registered','removed'].includes(e.type)) log(e.type,e.job.owner,e.job.id)
+  })
+  ctx.tools.guard(e => e.arguments.file_path === 'denied.json' ? 'blocked for offline test' : undefined)
+  ctx.on('tools/execute',async (e,next) => {
+    log('read',e.agent.id,e.arguments.file_path)
+    if (e.arguments.file_path === 'cancel.json') e.agent.cancel({kind:'user'})
+    return next()
+  })
+  ctx.on('agent/pre-step',async (e,next) => {
+    if (e.agent.id === 'test-command' && e.turn === 1 && e.step === 1) {
+      const r = await ctx.commands.execute(e.agent,'/ooo 读取 b.json。只返回 JSON v=起点#/v。',[],e.signal)
+      if (r) log('command',e.agent.id,'ooo')
+    }
+    return next()
+  })
+}
+`
+
+test('resident SDK keeps turns isolated, honors commands, denial, cancellation and job disposal',
+  { skip:process.env.OOO_TEST_INSTALLED !== '1', timeout:60000 },async t => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(),'resident-sdk-')))
+    t.after(() => rmSync(root,{recursive:true,force:true}))
+    const cwd = join(root,'workspace')
+    mkdirSync(cwd)
+    for (const v of ['a','b','cancel','denied']) writeFileSync(join(cwd,v+'.json'),JSON.stringify({v}))
+    const env = { PATH:process.env.PATH, HOME:root, TMPDIR:root, DSH_HOME:join(root,'dsh'), LANG:'en_US.UTF-8' }
+    const run = (...args) => execFileSync(cli,args,{env,cwd,encoding:'utf8',stdio:'pipe',timeout:30000})
+    assert.equal(run('--version').trim(),'0.3.0-rc.3')
+    const profile = ['--profile','test-ooo']
+    run(...profile,'--from-default-profile','sdk','--dump-config')
+    run('plugin',...profile,'add',await pack(root,{resident:true}),'--offline','--ignore-scripts')
+    const name = join(root,'observer.mjs')
+    const log = join(root,'events.log')
+    const overlay = join(root,'test.yml')
+    writeFileSync(name,observer)
+    writeFileSync(overlay,JSON.stringify([{insert:[{id:'resident-observer',name,config:{log}}]}]))
+    const child = spawn(cli,[...profile,'--patch',overlay],{cwd,env,stdio:'pipe'})
+    const exited = once(child,'close')
+    const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]()
+    child.stderr.resume()
+    let id = 0
+    const events = []
+    async function rpc(method,params) {
+      child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:++id,method,params})+'\n')
+      for (;;) {
+        const line = await lines.next()
+        assert.ok(!line.done,'Harness exited unexpectedly')
+        const reply = JSON.parse(line.value)
+        if (reply.method) {
+          assert.equal(reply.id,undefined,'unexpected client request')
+          if (reply.params.event) events.push(reply.params.event)
+          continue
+        }
+        assert.equal(reply.id,id)
+        assert.equal(reply.error,undefined)
+        return reply.result
+      }
+    }
+    async function ask(sessionId,text) {
+      events.length = 0
+      await rpc('session/query',{sessionId,contentBlocks:[{type:'text',text:'/ooo '+text}]})
+      await rpc('session/wait',{sessionId})
+      return events.filter(e => e.type === 'assistant/message').map(e => e.data.message.content[0].text)
+    }
+    try {
+      await rpc('initialize',{cwd,provider:'deepseek-official',model:'deepseek-v4-flash',reasoningEffort:'off',approvalRequests:true})
+      const query = '读取 a.json。另查 b.json。只返回 JSON a=起点#/v，b=另查1#/v。'
+      const answer = ['{"a":"a","b":"b"}']
+      assert.deepEqual(await ask('test-alpha',query),answer)
+      assert.deepEqual(await ask('test-beta',query.replace('a.json','b.json').replace('另查 b','另查 a')),['{"a":"b","b":"a"}'])
+      writeFileSync(join(cwd,'a.json'),'{"v":"updated"}')
+      assert.deepEqual(await ask('test-alpha',query),['{"a":"updated","b":"b"}'])
+      const rejected = await ask('test-alpha',query.replace('b.json','denied.json'))
+      assert.equal(rejected.length,1)
+      assert.match(rejected[0],/^OOO 已停止/)
+      assert.ok(!events.some(e => e.type === 'step/start' && e.data.step > 1))
+      assert.deepEqual(await ask('test-alpha',query.replace('b.json','cancel.json')),[])
+      assert.ok(events.some(e => e.type === 'turn/end' && e.data.reason.kind === 'aborted'))
+      assert.deepEqual(await ask('test-alpha',query),['{"a":"updated","b":"b"}'])
+      const replies = await ask('test-command','help')
+      assert.equal(replies.length,2)
+      assert.equal(replies[1],'{"v":"b"}')
+      const trace = readFileSync(log,'utf8').trim().split('\n').map(l => JSON.parse(l))
+      const by = type => trace.filter(e => e.event === type).map(e => e.owner+'/'+e.id).sort()
+      assert.deepEqual(by('command'),['test-command/ooo'])
+      assert.equal(by('registered').length,6)
+      assert.deepEqual(by('registered'),by('removed'))
+      assert.ok(!by('read').includes('test-alpha/denied.json'))
+      await rpc('shutdown',{})
+    } finally {
+      child.stdin.end()
+      const timer = setTimeout(() => child.kill(),3000)
+      try { await exited } finally { clearTimeout(timer) }
+    }
+  })

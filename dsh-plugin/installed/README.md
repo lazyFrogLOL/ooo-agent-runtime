@@ -1,5 +1,7 @@
 # 本机 Harness 试用
 
+常驻会话见 [独立的 /ooo 插件](RESIDENT.md)。本页其余内容介绍一次性 headless 启动器。
+
 当前验证范围为 macOS arm64 上 DeepSeek Harness 桌面版 0.3.0-rc.2、0.3.0-rc.3 随附的 CLI。需要 Node 24。该入口锁定宿主版本，找不到匹配的 CLI 会退出。可用 `OOO_DSH_BIN` 显式指定可执行文件。
 
 在仓库根目录运行。默认用 `./ooo setup` 准备的 esbuild、Zod、Ajv 和 ipaddr.js 构建本地包，再通过宿主的 `dsh plugin add` 离线加载。已有本地包时可设置 `OOO_HARNESS_TGZ` 为绝对路径，无需构建旧宿主。插件在本机进程内运行，只使用自己信任的包。

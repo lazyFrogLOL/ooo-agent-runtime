@@ -93,7 +93,7 @@ JS
       node "$loop/scripts/smoke.mjs"
       node "$loop/scripts/headless.mjs"
       (cd "$root" && ./ooo review --mock --json ooo_runtime/core.py tests/test_runtime.py)
-      (cd "$root" && node --test dsh-plugin/plan.test.mjs)
+      (cd "$root" && node --test dsh-plugin/plan.test.mjs dsh-plugin/installed/resident*.test.mjs)
     fi ;;
   demo) cd "$host"; node "$loop/scripts/headless.mjs" ;;
   run|review|plan|auto)

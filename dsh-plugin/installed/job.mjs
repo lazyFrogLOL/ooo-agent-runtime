@@ -24,7 +24,9 @@ export function startJob(jobs, owner, ref, signal, timeoutMs, execute) {
   if (signal.aborted) stop()
   const result = (async () => {
     try {
-      const view = await jobs.wait(id, timeoutMs, owner, signal)
+      // Keep the waiter alive during cancellation. Aborting the waiter before
+      // the worker settles lets tool-jobs inject a notice into the next turn.
+      const view = await jobs.wait(id, timeoutMs, owner)
       signal.throwIfAborted()
       if (view.status !== 'completed') throw Error('background input ' + ref + ' did not complete')
       const text = jobs.read(id, owner).result
@@ -33,7 +35,12 @@ export function startJob(jobs, owner, ref, signal, timeoutMs, execute) {
     } finally {
       signal.removeEventListener('abort', stop)
       try {
-        if (['running','stopping'].includes(jobs.get(id,owner).status)) stop()
+        if (['running','stopping'].includes(jobs.get(id,owner).status)) {
+          // A timed-out wait has already detached from the registry.
+          const drained = jobs.wait(id, timeoutMs, owner)
+          stop()
+          await drained
+        }
       } finally {
         await done
         try { jobs.remove(id, owner) } catch { /* registry already disposed or draining */ }
