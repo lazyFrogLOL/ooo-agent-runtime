@@ -257,3 +257,20 @@ test('ignore mismatched and malformed streamed requests and suppress launches on
   assert.equal(h.events.length,0)
   await h.cleanup()
 })
+
+test('a fresh lookup skips both explicit and manifest-derived web requests', async () => {
+  for (const text of [task+'要求实时结果。',dynamic+'请刷新。',task+'请重新核实。']) {
+    const h=harness()
+    await h.begin(text)
+    await h.stream()
+    await h.foreground({name:'read',args:{file_path:'package.json'}})
+    const data=receipt('{"dependencies":{"ajv":"8.20.0"}}')
+    data.turn=1
+    data.message.toolCallId='fg'
+    h.hooks['session/event'](h.agent.session,{type:'tool/result',data})
+    await h.stream()
+    assert.equal(await h.foreground(),'native')
+    assert.equal(h.requests.length,0)
+    await h.cleanup()
+  }
+})

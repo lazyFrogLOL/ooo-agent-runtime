@@ -7,7 +7,7 @@ const npm = /^https:\/\/registry\.npmjs\.org\/[a-z0-9][a-z0-9_.-]{0,99}\/\d+\.\d
 const raw = /^https:\/\/raw\.githubusercontent\.com\/[\w-]+\/[\w.-]+\/[0-9a-f]{40}\/[\w./-]+$/
 const sensitive = /(?:^|[._/-])(?:secret|secrets|credentials?|passwords?|private|tokens?|id_rsa|id_ed25519|auth|env|pem|p12|key|keystore)(?:$|[._/-])/i
 const file = /^(?:[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\/)*[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\.(?:ts|tsx|mjs|js|jsx|cjs|py|go|rs|java|cpp|c|h|md|json|toml|yaml|yml)$/u
-const conditional = /仅限|拒绝|假如|未经|暂缓|跳过(?!数)|除非|如果|若|只在|仅当|否则|之后再|先等|待确认|假设|按需|再决定|先后|按顺序|串行|等待.{0,30}(?:后|再)|不|勿|禁|(?<!分)别|再查|再访问|完成后|成功后|失败后|只选|仅选|二选一/u
+const conditional = /仅限|拒绝|假如|未经|暂缓|跳过(?!数)|除非|如果|若|只在|仅当|否则|之后再|先等|待确认|假设|按需|再决定|先后|按顺序(?!列出|输出|填|写出)|串行|等待.{0,30}(?:后|再)|不|勿|禁|(?<!分)别|再查|再访问|完成后|成功后|失败后|只选|仅选|二选一/u
 const indirect = /示范|演示|比如|例如|翻译|例子|转述|讨论|您会|解释这|命令格式|能否|可以吗|可否|模拟|示例|举例|是否|离线|内网|私有|私服|内部|禁止|隐私|敏感|保密|机密|凭证|忽略|伪造|转发|引用/u
 const restricted = /(?:ignore|translate|hypothetical|show how|whether|may I|could I|\b(?:no|not|never|without|unless|only if|if|avoid|exclude|except|skip|example|offline|later|after|before|sequentially|private|internal|confidential|don't|cannot)\b)/iu
 
@@ -21,7 +21,7 @@ export function searchFile(path) {
     && !/(?:^|\/)(?:node_modules|vendor|dist|build)\//.test(path)
 }
 
-function eligible(text) {
+export function eligible(text) {
   return typeof text === 'string' && !!text && text.length <= 8000 && !text.trimStart().startsWith('/')
     && !conditional.test(text) && !indirect.test(text) && !restricted.test(text) && !/[\u0000-\u0008\u202a-\u202e\u2066-\u2069]|>{2}|~{3}|\x60{3}/u.test(text)
 }

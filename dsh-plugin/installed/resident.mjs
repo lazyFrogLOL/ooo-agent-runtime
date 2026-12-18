@@ -23,7 +23,7 @@ const instruction = [
 ].join('\n')
 
 export function apply(ctx, settings) {
-  if (settings?.prefetch !== false) attachPrefetch(ctx,isAgentLoopRequest,settings?.networkPrefetch !== false)
+  if (settings?.prefetch !== false) attachPrefetch(ctx,isAgentLoopRequest,settings?.networkPrefetch !== false,settings?.earlyTests)
   const pending = new WeakMap()
   const lifetime = new AbortController()
   ctx.effect(() => () => lifetime.abort())

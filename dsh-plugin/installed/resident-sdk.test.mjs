@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline'
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { digestInputs } from './test-policy.mjs'
 import { pack, residentVersions } from './pack.mjs'
 
 const cli = process.env.OOO_DSH_BIN || '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
@@ -23,6 +24,15 @@ export function apply(ctx,c) {
   // Replace provider I/O only. Tool definitions, execution and ordered commits
   // come from the installed SDK. There is no key in the child environment.
   const fake = async function*(req,next) {
+    if (req.sessionId==='test-bash-repeat') {
+      const index=req.messages.filter(m=>m.role==='assistant').length
+      const block=index>=2?{type:'text',text:'done'}:
+        {type:'tool-call',id:'call_test_'+index,name:'bash',arguments:JSON.stringify({command:c.command,timeoutMs:15000,description:'Test call '+index})}
+      yield {type:'block-start',index:0,blockType:block.type}
+      yield {type:'block-end',index:0,block}
+      yield {type:'finish',reason:{kind:index>=2?'stop':'tool-calls'}}
+      return
+    }
     if (!req.sessionId?.startsWith('test-transparent')) return yield* next()
     const round = req.messages.filter(m => m.source?.kind === 'user').length
     const second = req.messages.at(-1).role !== 'user'
@@ -74,7 +84,17 @@ test('resident SDK keeps turns isolated, honors commands, denial, cancellation a
     const log = join(root,'events.log')
     const overlay = join(root,'test.yml')
     writeFileSync(name,observer)
-    writeFileSync(overlay,JSON.stringify([{insert:[{id:'resident-observer',name,config:{log}}]}]))
+    const inputs=['fixture.test.mjs']
+    const command='node --test fixture.test.mjs'
+    writeFileSync(join(cwd,inputs[0]),[
+      "import {appendFileSync} from 'node:fs'",
+      "import {test} from 'node:test'",
+      "test('counter',()=>appendFileSync('started.txt','x'))",
+    ].join('\n'))
+    const sha256=await digestInputs(cwd,inputs)
+    const earlyTests=[{command,cwd,inputs,sha256,timeoutMs:15000}]
+    writeFileSync(overlay,JSON.stringify([{insert:[{id:'resident-observer',name,config:{log,command}}]},
+      {id:'ooo-resident',name:'dsh-ooo',config:{earlyTests}}]))
     const child = spawn(cli,[...profile,'--patch',overlay],{cwd,env,stdio:'pipe'})
     const exited = once(child,'close')
     const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]()
@@ -142,12 +162,20 @@ test('resident SDK keeps turns isolated, honors commands, denial, cancellation a
       const fallback = await grep('test-transparent-fallback')
       assert.equal(fallback.isError,false)
       assert.ok(JSON.stringify(fallback.content).includes('sample-'+turns))
+      await ask('test-bash-repeat','请在根目录运行一次 '+command+'，超时 15 秒。','')
+      const commands = events.filter(e=>e.type==='tool/result').map(e=>e.data.message)
+      assert.deepEqual(commands.map(m=>m.toolCallId),['call_test_0','call_test_1'])
+      assert.ok(commands.every(m=>!m.isError && JSON.stringify(m.content).includes('exitCode=0')),
+        JSON.stringify(commands.map(m=>m.content)).slice(-1200))
+      assert.equal(readFileSync(join(cwd,'started.txt'),'utf8'),'x')
       const trace = readFileSync(log,'utf8').trim().split('\n').map(l => JSON.parse(l))
       const by = type => trace.filter(e => e.event === type).map(e => e.owner+'/'+e.id).sort()
       assert.deepEqual(by('command'),['test-command/ooo'])
-      assert.equal(by('spec-start').length,turns+2)
-      assert.deepEqual(by('spec-hit'),Array(turns).fill('test-transparent/grep'))
-      assert.equal(by('registered').length,turns+8)
+      assert.equal(by('spec-start').length,turns+3)
+      assert.deepEqual(by('spec-hit'),['test-bash-repeat/bash',...Array(turns).fill('test-transparent/grep')])
+      assert.deepEqual(by('spec-reuse'),['test-bash-repeat/bash'])
+      assert.equal(by('registered').filter(x=>x.startsWith('test-bash-repeat/bash-')).length,1)
+      assert.equal(by('registered').length,turns+9)
       assert.deepEqual(by('registered'),by('removed'))
       assert.ok(!by('read').includes('test-alpha/denied.json'))
       await rpc('shutdown',{})

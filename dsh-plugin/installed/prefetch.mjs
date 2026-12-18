@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
+import { earlyTests } from './early-test.mjs'
+import { testIntent } from './test-policy.mjs'
 import { startJob } from './job.mjs'
 import { predict, searchIntent, namedPackages, fromManifest, keyOf, fingerprint, usable } from './predict.mjs'
 import { parseAnswer } from '../packages/ooo-loop/src/parse-json.ts'
@@ -11,7 +13,15 @@ const now = () => performance.now()
 
 // Each turn is a separate owner, even when a session is resumed with the
 // same name. Only approved tool invocations can consume a speculative value.
-export function attachPrefetch(ctx,isLoop,network = true) {
+export function retentionMs(e,waitMs=0) {
+  if (e.tool.name!=='web_fetch') return 30000
+  if (e.tool.args.url.startsWith('https://raw.githubusercontent.com/')) return 300000
+  // A release's registry metadata can change. Allow only actual time spent
+  // waiting on an approved test, never an unbounded turn-wide extension.
+  return 30000+Math.min(150000,Math.max(0,waitMs-(e.priorWait??0)))
+}
+
+export function attachPrefetch(ctx,isLoop,network = true,pins=[]) {
   const active = new Map()
   const requests = new WeakMap()
   const pending = new Map()
@@ -23,6 +33,7 @@ export function attachPrefetch(ctx,isLoop,network = true) {
         tool:entry.tool.name,phase:entry.phase,...fields})
     } catch { /* telemetry cannot affect a foreground result */ }
   }
+  const tests=earlyTests(ctx,pending,inScope,note)
   function close(t) {
     if (!t) return
     if (t.closing) return t.closing
@@ -30,7 +41,11 @@ export function attachPrefetch(ctx,isLoop,network = true) {
     requests.delete(t.signal)
     t.signal.removeEventListener('abort',t.cancel)
     t.stop.abort()
-    t.closing = Promise.allSettled([...t.entries.values()].map(e => e.done)).then(() => {
+    t.closing = Promise.allSettled([t.test?.done,...[...t.entries.values()].map(e => e.done)]).then(() => {
+      if (t.test) {
+        if (!t.test.uses) note(t,'discard',t.test)
+        t.test.value=undefined
+      }
       for (const e of t.entries.values()) {
         if (!e.used) note(t,'discard',e)
         e.value = undefined
@@ -67,11 +82,14 @@ export function attachPrefetch(ctx,isLoop,network = true) {
     const m = messages[0]
     if (!current(m) || m.content.length !== 1 || m.content[0].type !== 'text') return result
     const text = m.content[0].text
-    const hints = predict(text).filter(h => network || h.name !== 'web_fetch')
-    const packages = network ? namedPackages(text) : []
-    if (!hints.length && !packages.length && !searchIntent(text)) return result
+    const cwd=ctx.workingDirectory.get(agent.session)
+    const pin=testIntent(text,cwd,pins)
+    const fresh=/(?:重新|实时|最新|即时|此刻|再取|再做一次|刷新|\b(?:fresh|latest|recheck|again|refresh)\b)/iu.test(text)
+    const hints = predict(text).filter(h => (network && !fresh) || h.name !== 'web_fetch')
+    const packages = network && !fresh ? namedPackages(text) : []
+    if (!pin && !hints.length && !packages.length && !searchIntent(text)) return result
     const t = {agent,turn,signal,hints,packages,reads:new Set(),text,id:m.id,entries:new Map(),stop:new AbortController(),
-      cwd:ctx.workingDirectory.get(agent.session),running:0}
+      cwd,pin,waitMs:0,running:0}
     t.cancel = () => { void close(t) }
     active.set(agent,t)
     requests.set(signal,t)
@@ -97,7 +115,7 @@ export function attachPrefetch(ctx,isLoop,network = true) {
     const definition = ctx.tools.get(tool.name,t.agent)
     if (definition?.isConcurrencySafe?.(tool.args) !== true) return
     const id = hidden+randomUUID()
-    const entry = {owner:t,tool,phase,definition,seq:t.entries.size+1,start:now(),id,stop:new AbortController()}
+    const entry = {owner:t,tool,phase,definition,priorWait:t.waitMs,seq:t.entries.size+1,start:now(),id,stop:new AbortController()}
     t.entries.set(key,entry)
     t.running++
     pending.set(id,entry)
@@ -143,6 +161,7 @@ export function attachPrefetch(ctx,isLoop,network = true) {
     }
     const visible = new Set(req.tools?.map(d => d.name))
     try {
+      tests.start(t,visible)
       for (const hint of t.hints) launch(t,hint,hint.phase ?? 'prompt',visible)
     } catch { void close(t) }
     // Preserve the exact outgoing prompt, tool definitions and stream. A later
@@ -171,6 +190,7 @@ export function attachPrefetch(ctx,isLoop,network = true) {
       const {owner:t,tool} = entry
       if (!inScope(t) || exec.agent !== t.agent || exec.host || exec.definition !== entry.definition)
         throw Error('Stale prediction')
+      if (entry.phase==='test') return tests.dispatch(entry,exec,next)
       if (tool.name === 'grep') {
         entry.version = await fingerprint(t.cwd,tool.args.path)
         if (!entry.version) throw Error('Unsupported file')
@@ -185,7 +205,7 @@ export function attachPrefetch(ctx,isLoop,network = true) {
     const t = active.get(exec.agent)
     if (!t) return next()
     if (exec.name === 'job_list' || exec.name === 'job_output') {
-      await close(t)
+      if (!t.test) await close(t)
       return next()
     }
     if (!publicRead.has(exec.name)) {
@@ -195,7 +215,14 @@ export function attachPrefetch(ctx,isLoop,network = true) {
       const local = [...t.entries.values()].filter(e => e.tool.name === 'grep')
       for (const e of local) e.stop.abort()
       await Promise.allSettled(local.map(e => e.done))
-      return next()
+      if (!t.test) return next()
+      if (exec.name==='job_kill') return next()
+      const begin=now()
+      try { return await tests.foreground(t,exec,next) }
+      finally {
+        if (exec.name==='bash' && exec.arguments.command===t.pin.command && t.test.uses)
+          t.waitMs+=now()-begin
+      }
     }
     if (!exec.toolStep || exec.parent || exec.host) return next()
     if (exec.name === 'read' && t.packages.length && t.reads.size < 8 &&
@@ -206,7 +233,7 @@ export function attachPrefetch(ctx,isLoop,network = true) {
       e.claimed = true
       const arrived = now()
       if (!e.ready) await e.done
-      if (e.value && !e.stop.signal.aborted && inScope(t) && !exec.signal.aborted && now()-e.start <= 30000
+      if (e.value && !e.stop.signal.aborted && inScope(t) && !exec.signal.aborted && now()-e.start <= retentionMs(e,t.waitMs)
         && (!e.version || e.version === await fingerprint(t.cwd,e.tool.args.path)) && !e.stop.signal.aborted && inScope(t)) {
         e.used = true
         note(t,'hit',e,{callId:exec.callId,leadMs:arrived-e.start,waitMs:now()-arrived})
